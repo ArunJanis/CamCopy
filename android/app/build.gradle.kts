@@ -6,7 +6,9 @@ plugins {
 
 android {
     namespace = "com.marcosofboxdex.camcopy"
-    compileSdk = flutter.compileSdkVersion
+    // permission_handler needs SDK 37 to compile. This does not change
+    // which phones the app runs on (minSdk) or how it behaves (targetSdk).
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
