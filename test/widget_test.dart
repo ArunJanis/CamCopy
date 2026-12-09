@@ -3,8 +3,11 @@ import 'dart:typed_data';
 
 import 'package:camcopy/logic/app_controller.dart';
 import 'package:camcopy/services/camera_service.dart';
+import 'package:camcopy/services/clipboard_service.dart';
 import 'package:camcopy/services/permission_service.dart';
+import 'package:camcopy/services/speech_service.dart';
 import 'package:camcopy/services/text_reader_service.dart';
+import 'package:camcopy/services/vibration_service.dart';
 import 'package:camcopy/ui/app_view.dart';
 import 'package:camcopy/ui/camera_screen.dart';
 import 'package:camcopy/ui/opening_screen.dart';
@@ -19,6 +22,7 @@ class FakeCamera implements CameraService {
   final bool fails;
   bool _running = false;
   int starts = 0;
+  bool paused = false;
   void Function(CameraFrame frame)? _onFrame;
 
   @override
@@ -45,9 +49,21 @@ class FakeCamera implements CameraService {
   }
 
   @override
+  Future<void> pause() async {
+    _onFrame = null;
+    paused = true;
+  }
+
+  @override
+  Future<void> resume() async {
+    paused = false;
+  }
+
+  @override
   Future<void> stop() async {
     _onFrame = null;
     _running = false;
+    paused = false;
   }
 
   @override
@@ -100,6 +116,38 @@ class FakeReader implements TextReaderService {
   Future<void> close() async {}
 }
 
+/// Stands in for the clipboard and remembers what was copied.
+class FakeClipboard implements ClipboardService {
+  final List<String> copied = [];
+
+  @override
+  Future<void> copy(String text) async => copied.add(text);
+}
+
+/// Stands in for the phone's voice and remembers what was said.
+class FakeSpeech implements SpeechService {
+  final List<String> said = [];
+
+  @override
+  Future<void> warmUp() async {}
+
+  @override
+  Future<void> say(String text) async => said.add(text);
+
+  @override
+  Future<void> stop() async {}
+}
+
+/// Stands in for the vibration motor and counts the buzzes.
+class FakeVibration implements VibrationService {
+  int buzzes = 0;
+
+  @override
+  Future<void> buzz() async {
+    buzzes++;
+  }
+}
+
 /// A block of text in the middle of the picture.
 FoundText found(String text) =>
     FoundText(text, const Rect.fromLTRB(0.2, 0.40, 0.8, 0.46));
@@ -111,11 +159,17 @@ AppController makeController({
   bool allowed = true,
   FakePermissions? permissions,
   FakeReader? reader,
+  FakeClipboard? clipboard,
+  FakeSpeech? speech,
+  FakeVibration? vibration,
 }) {
   return AppController(
     camera: camera ?? FakeCamera(),
     permissions: permissions ?? FakePermissions(allowed: allowed),
     reader: reader ?? FakeReader(),
+    clipboard: clipboard ?? FakeClipboard(),
+    speech: speech ?? FakeSpeech(),
+    vibration: vibration ?? FakeVibration(),
   );
 }
 
@@ -384,6 +438,137 @@ void main() {
       expect(controller.stage, AppStage.live);
 
       controller.dispose();
+    });
+  });
+
+  group('copying', () {
+    late FakeCamera camera;
+    late FakeReader reader;
+    late FakeClipboard clipboard;
+    late FakeSpeech speech;
+    late FakeVibration vibration;
+    late AppController controller;
+
+    /// Opens the app on the camera screen with the phone number in view.
+    Future<void> openWithText(WidgetTester tester, {bool showText = true}) async {
+      camera = FakeCamera();
+      reader = FakeReader();
+      clipboard = FakeClipboard();
+      speech = FakeSpeech();
+      vibration = FakeVibration();
+      controller = makeController(
+        camera: camera,
+        reader: reader,
+        clipboard: clipboard,
+        speech: speech,
+        vibration: vibration,
+      );
+      await tester.pumpWidget(
+        ChangeNotifierProvider<AppController>.value(
+          value: controller,
+          child: const AppView(),
+        ),
+      );
+      unawaited(controller.start());
+      controller.openingShown();
+      await tester.pump(const Duration(milliseconds: 1600));
+      await tester.pump(const Duration(milliseconds: 600));
+      if (!showText) return;
+      reader.next = [phoneNumber];
+      camera.sendFrame();
+      await tester.pump(const Duration(milliseconds: 500));
+      camera.sendFrame();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(controller.stage, AppStage.textFound);
+    }
+
+    Future<void> close(WidgetTester tester) async {
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pumpWidget(const SizedBox.shrink());
+      controller.dispose();
+    }
+
+    testWidgets('COPY cannot be pressed while no text is found', (
+      tester,
+    ) async {
+      await openWithText(tester, showText: false);
+
+      await tester.tap(find.text('COPY'));
+      await tester.pump();
+
+      expect(clipboard.copied, isEmpty);
+      expect(controller.stage, AppStage.live);
+      await close(tester);
+    });
+
+    testWidgets('COPY copies, holds the picture and confirms three ways', (
+      tester,
+    ) async {
+      await openWithText(tester);
+
+      await tester.tap(find.text('COPY'));
+      await tester.pump();
+
+      expect(clipboard.copied, ['Call 98765 43210']);
+      expect(controller.stage, AppStage.copied);
+      expect(camera.paused, isTrue);
+      expect(vibration.buzzes, 1);
+      expect(speech.said, ['Copied']);
+      expect(find.text('Copied'), findsOneWidget);
+      expect(find.text('SCAN AGAIN'), findsOneWidget);
+      expect(find.text('Call 98765 43210'), findsOneWidget);
+
+      // The message goes after a moment; the held picture and text stay.
+      await tester.pump(const Duration(milliseconds: 2600));
+      expect(controller.stage, AppStage.frozen);
+      expect(find.text('Copied'), findsNothing);
+      expect(find.text('Call 98765 43210'), findsOneWidget);
+
+      // Nothing is read while the picture is held.
+      final readsBefore = reader.reads;
+      camera.sendFrame();
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(reader.reads, readsBefore);
+
+      await close(tester);
+    });
+
+    testWidgets('SCAN AGAIN goes back to the live camera', (tester) async {
+      await openWithText(tester);
+      await tester.tap(find.text('COPY'));
+      await tester.pump(const Duration(milliseconds: 900));
+
+      await tester.tap(find.text('SCAN AGAIN'));
+      await tester.pump();
+
+      expect(controller.stage, AppStage.live);
+      expect(camera.paused, isFalse);
+      expect(controller.text, isEmpty);
+      expect(find.text('COPY'), findsOneWidget);
+      expect(find.text('Point the camera at some writing'), findsOneWidget);
+
+      // Reading starts again.
+      final readsBefore = reader.reads;
+      camera.sendFrame();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(reader.reads, readsBefore + 1);
+
+      await close(tester);
+    });
+
+    testWidgets('a shaky double tap on COPY does not undo the copy', (
+      tester,
+    ) async {
+      await openWithText(tester);
+
+      await tester.tap(find.text('COPY'));
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.tap(find.text('SCAN AGAIN'));
+      await tester.pump();
+
+      expect(controller.stage, AppStage.copied);
+      expect(clipboard.copied, hasLength(1));
+      await close(tester);
     });
   });
 }

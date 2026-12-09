@@ -13,6 +13,13 @@ abstract final class Brand {
   /// Warm near-white for the text panel, easy on the eyes in sunlight.
   static const Color paper = Color(0xFFFBF9F4);
 
+  /// Slightly lighter navy for a button that cannot be pressed yet.
+  static const Color navyRaised = Color(0xFF1E3150);
+
+  /// Light blue-grey text for a button that cannot be pressed yet. Still
+  /// easy to read on [navyRaised].
+  static const Color softOnNavy = Color(0xFFC9D2E0);
+
   /// Light red that stays readable on navy.
   static const Color alert = Color(0xFFFFB4AB);
 

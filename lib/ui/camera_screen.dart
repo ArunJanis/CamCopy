@@ -5,9 +5,11 @@ import 'package:provider/provider.dart';
 
 import '../logic/app_controller.dart';
 import 'brand.dart';
+import 'widgets/big_button.dart';
 
-/// Main screen: the live camera picture with a gold frame, and below it a
-/// light panel showing the text found inside the frame.
+/// Main screen: the camera picture with a gold frame, a light panel showing
+/// the text found inside the frame, and one big button under it: COPY while
+/// scanning, SCAN AGAIN once the text has been copied.
 class CameraScreen extends StatelessWidget {
   const CameraScreen({super.key});
 
@@ -29,17 +31,41 @@ class CameraScreen extends StatelessWidget {
         'The camera could not start.\n\nClose CamCopy and open it again.',
       );
     } else if (previewSize != null) {
+      final held = stage == AppStage.copied || stage == AppStage.frozen;
       body = Column(
         children: [
           Expanded(
-            child: _CameraArea(
-              previewSize: previewSize,
-              preview: controller.buildPreview(),
-              onTapAt: controller.focusAt,
-              onReadingArea: controller.setReadingArea,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                _CameraArea(
+                  previewSize: previewSize,
+                  preview: controller.buildPreview(),
+                  showFrame: !held,
+                  onTapAt: held ? null : controller.focusAt,
+                  onReadingArea: controller.setReadingArea,
+                ),
+                if (stage == AppStage.copied) const _CopiedMessage(),
+              ],
             ),
           ),
-          _TextPanel(text: controller.text),
+          _BottomArea(
+            text: controller.text,
+            button: held
+                ? BigButton(
+                    label: 'SCAN AGAIN',
+                    icon: Icons.photo_camera_rounded,
+                    kind: BigButtonKind.plain,
+                    onPressed: controller.scanAgain,
+                  )
+                : BigButton(
+                    label: 'COPY',
+                    icon: Icons.content_copy_rounded,
+                    onPressed: stage == AppStage.textFound
+                        ? controller.copy
+                        : null,
+                  ),
+          ),
         ],
       );
     } else {
@@ -80,19 +106,22 @@ class _CoverFit {
       value < 0.0 ? 0.0 : (value > 1.0 ? 1.0 : value);
 }
 
-/// The live camera picture with the gold reading frame. Tapping focuses on
-/// that spot and shows a gold ring there so the user sees the tap worked.
+/// The camera picture with the gold reading frame. Tapping focuses on that
+/// spot and shows a gold ring there so the user sees the tap worked. While
+/// the picture is held still, the frame is hidden and taps do nothing.
 class _CameraArea extends StatefulWidget {
   const _CameraArea({
     required this.previewSize,
     required this.preview,
+    required this.showFrame,
     required this.onTapAt,
     required this.onReadingArea,
   });
 
   final Size previewSize;
   final Widget preview;
-  final ValueChanged<Offset> onTapAt;
+  final bool showFrame;
+  final ValueChanged<Offset>? onTapAt;
   final ValueChanged<Rect> onReadingArea;
 
   @override
@@ -121,7 +150,8 @@ class _CameraAreaState extends State<_CameraArea> {
   Widget build(BuildContext context) {
     final picture = widget.previewSize;
     final topInset = MediaQuery.paddingOf(context).top;
-    final ring = _ringAt;
+    final onTapAt = widget.onTapAt;
+    final ring = onTapAt == null ? null : _ringAt;
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -137,13 +167,15 @@ class _CameraAreaState extends State<_CameraArea> {
 
         return GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTapUp: (details) {
-            widget.onTapAt(fit.toPicture(details.localPosition));
-            setState(() {
-              _ringAt = details.localPosition;
-              _taps++;
-            });
-          },
+          onTapUp: onTapAt == null
+              ? null
+              : (details) {
+                  onTapAt(fit.toPicture(details.localPosition));
+                  setState(() {
+                    _ringAt = details.localPosition;
+                    _taps++;
+                  });
+                },
           child: Stack(
             fit: StackFit.expand,
             children: [
@@ -157,7 +189,10 @@ class _CameraAreaState extends State<_CameraArea> {
                   ),
                 ),
               ),
-              IgnorePointer(child: CustomPaint(painter: _FramePainter(frame))),
+              if (widget.showFrame)
+                IgnorePointer(
+                  child: CustomPaint(painter: _FramePainter(frame)),
+                ),
               if (ring != null)
                 Positioned(
                   left: ring.dx - _FocusRing.size / 2,
@@ -253,7 +288,34 @@ class _FocusRing extends StatelessWidget {
   }
 }
 
-/// Light panel under the camera showing the text found, or a hint.
+/// Navy strip under the camera with the text panel and the main button.
+class _BottomArea extends StatelessWidget {
+  const _BottomArea({required this.text, required this.button});
+
+  final String text;
+  final Widget button;
+
+  @override
+  Widget build(BuildContext context) {
+    return ColoredBox(
+      color: Brand.navy,
+      child: SafeArea(
+        top: false,
+        minimum: const EdgeInsets.all(16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _TextPanel(text: text),
+            const SizedBox(height: 14),
+            button,
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Light panel showing the text found, or a hint when there is none.
 /// It keeps the same height whether or not text is found, so the camera
 /// picture above it never jumps.
 class _TextPanel extends StatelessWidget {
@@ -264,7 +326,7 @@ class _TextPanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final screenHeight = MediaQuery.sizeOf(context).height;
-    final height = math.min(math.max(screenHeight * 0.3, 170.0), 360.0);
+    final height = math.min(math.max(screenHeight * 0.26, 150.0), 320.0);
 
     final Widget content = text.isEmpty
         ? const Center(
@@ -299,23 +361,58 @@ class _TextPanel extends StatelessWidget {
             ),
           );
 
-    return ColoredBox(
-      color: Brand.navy,
-      child: SafeArea(
-        top: false,
-        minimum: const EdgeInsets.fromLTRB(16, 16, 16, 16),
-        child: SizedBox(
-          height: height,
-          width: double.infinity,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              color: Brand.paper,
-              borderRadius: BorderRadius.circular(20),
-            ),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(20),
-              child: content,
-            ),
+    return SizedBox(
+      height: height,
+      width: double.infinity,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: Brand.paper,
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(20),
+          child: content,
+        ),
+      ),
+    );
+  }
+}
+
+/// Big "Copied" message shown over the held picture for a moment after COPY.
+class _CopiedMessage extends StatelessWidget {
+  const _CopiedMessage();
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Semantics(
+        liveRegion: true,
+        label: 'Copied',
+        excludeSemantics: true,
+        child: Container(
+          margin: const EdgeInsets.all(24),
+          padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 22),
+          decoration: BoxDecoration(
+            color: const Color(0xEB02142C),
+            borderRadius: BorderRadius.circular(28),
+            border: Border.all(color: Brand.gold, width: 4),
+          ),
+          child: const Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.check_circle_rounded, color: Brand.gold, size: 56),
+              SizedBox(width: 16),
+              Flexible(
+                child: Text(
+                  'Copied',
+                  style: TextStyle(
+                    color: Brand.white,
+                    fontSize: 42,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),

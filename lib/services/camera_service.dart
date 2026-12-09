@@ -118,6 +118,23 @@ class CameraService {
     }
   }
 
+  /// Holds the picture still on the screen and stops handing pictures over.
+  Future<void> pause() async {
+    await stopFrames();
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+    if (controller.value.isPreviewPaused) return;
+    await controller.pausePreview();
+  }
+
+  /// Lets the picture move again after [pause].
+  Future<void> resume() async {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+    if (!controller.value.isPreviewPaused) return;
+    await controller.resumePreview();
+  }
+
   /// Closes the camera and frees it for other apps.
   Future<void> stop() async {
     await stopFrames();

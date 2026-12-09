@@ -11,10 +11,12 @@ dependencies:
   flutter:
     sdk: flutter
   camera: ^0.12.2
+  flutter_tts: ^4.2.5
   google_mlkit_text_recognition: ^1.0.3
   material_ui: ^1.13.0
   permission_handler: ^13.1.1
   provider: ^6.1.5+1
+  vibration: ^3.3.0
 
 dev_dependencies:
   flutter_test:

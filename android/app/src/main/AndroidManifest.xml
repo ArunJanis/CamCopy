@@ -7,6 +7,9 @@
         android:name="android.hardware.camera"
         android:required="true" />
 
+    <!-- A short buzz when text is copied. Granted at install, no prompt. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
     <!-- No internet: CamCopy works fully offline and nothing leaves the
          phone. Debug builds keep internet for Flutter's development tools. -->
     <uses-permission
@@ -56,11 +59,15 @@
             android:name="flutterEmbedding"
             android:value="2" />
     </application>
-    <!-- Lets the Flutter engine find apps that can process selected text. -->
     <queries>
+        <!-- Lets the Flutter engine find apps that can process selected text. -->
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
+        </intent>
+        <!-- Lets the app find the phone's text-to-speech voice. -->
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
     </queries>
 </manifest>

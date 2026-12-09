@@ -4,8 +4,11 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
 import '../services/camera_service.dart';
+import '../services/clipboard_service.dart';
 import '../services/permission_service.dart';
+import '../services/speech_service.dart';
 import '../services/text_reader_service.dart';
+import '../services/vibration_service.dart';
 import 'text_cleaner.dart';
 import 'text_tracker.dart';
 
@@ -23,10 +26,11 @@ enum AppStage {
   /// Camera running, readable text shown in the panel.
   textFound,
 
-  /// Camera image held still.
+  /// Text was copied; the camera picture is held still and the copied text
+  /// stays in the panel until the user scans again.
   frozen,
 
-  /// Text has just been copied.
+  /// Text has just been copied: as [frozen], with a big "Copied" message.
   copied,
 
   /// The user has not allowed camera access.
@@ -41,18 +45,28 @@ class AppController extends ChangeNotifier {
     CameraService? camera,
     PermissionService? permissions,
     TextReaderService? reader,
+    ClipboardService? clipboard,
+    SpeechService? speech,
+    VibrationService? vibration,
     this.minOpeningTime = const Duration(milliseconds: 1500),
     this.maxOpeningTime = const Duration(seconds: 3),
     this.readInterval = const Duration(milliseconds: 500),
+    this.copiedMessageTime = const Duration(milliseconds: 2500),
   }) : _camera = camera ?? CameraService(),
        _permissions = permissions ?? PermissionService(),
-       _reader = reader ?? TextReaderService() {
+       _reader = reader ?? TextReaderService(),
+       _clipboard = clipboard ?? ClipboardService(),
+       _speech = speech ?? SpeechService(),
+       _vibration = vibration ?? VibrationService() {
     _lifecycle = AppLifecycleListener(onHide: _onHidden, onShow: _onShown);
   }
 
   final CameraService _camera;
   final PermissionService _permissions;
   final TextReaderService _reader;
+  final ClipboardService _clipboard;
+  final SpeechService _speech;
+  final VibrationService _vibration;
   late final AppLifecycleListener _lifecycle;
 
   /// Once the logo is on screen, it stays at least this long.
@@ -65,6 +79,13 @@ class AppController extends ChangeNotifier {
   /// At most one camera picture is read in this time. Reading every picture
   /// would make cheap phones lag and heat up.
   final Duration readInterval;
+
+  /// How long the big "Copied" message stays on screen.
+  final Duration copiedMessageTime;
+
+  /// Right after COPY, taps on the button are ignored for this long, so a
+  /// shaky double tap does not hit SCAN AGAIN by accident.
+  static const Duration _doubleTapGuard = Duration(milliseconds: 800);
 
   AppStage _stage = AppStage.opening;
   AppStage get stage => _stage;
@@ -96,6 +117,16 @@ class AppController extends ChangeNotifier {
 
   /// Debug builds only: block count from the last read, to log changes.
   int _lastFoundCount = -1;
+
+  /// Ends the big "Copied" message.
+  Timer? _copiedTimer;
+
+  /// True while the text is being put on the clipboard.
+  bool _copying = false;
+
+  /// True for a moment after COPY, while SCAN AGAIN ignores taps.
+  bool _justCopied = false;
+  Timer? _justCopiedTimer;
 
   // ---------------------------------------------------------------------------
   // What the screens read
@@ -156,6 +187,63 @@ class AppController extends ChangeNotifier {
     _readingArea = area;
   }
 
+  /// Reported by the COPY button. Copies the text in the panel, holds the
+  /// picture still, and confirms with a message, a buzz and the spoken word
+  /// "Copied".
+  Future<void> copy() async {
+    if (_copying || _stage != AppStage.textFound || _text.isEmpty) return;
+    final text = _text;
+
+    _copying = true;
+    try {
+      await _clipboard.copy(text);
+    } catch (error) {
+      if (kDebugMode) debugPrint('CamCopy: could not copy: $error');
+      return;
+    } finally {
+      _copying = false;
+    }
+    if (_disposed || _hidden || !_isLive) return;
+
+    // The panel keeps showing exactly what went onto the clipboard, even if
+    // a read finished while it was being copied.
+    _text = text;
+    _setStage(AppStage.copied);
+    unawaited(
+      _runCamera(_camera.pause).catchError((Object error) {
+        if (kDebugMode) debugPrint('CamCopy: could not hold the picture: $error');
+      }),
+    );
+    unawaited(_vibration.buzz());
+    unawaited(_sayQuietly('Copied'));
+
+    _justCopied = true;
+    _justCopiedTimer?.cancel();
+    _justCopiedTimer = Timer(_doubleTapGuard, () => _justCopied = false);
+
+    _copiedTimer?.cancel();
+    _copiedTimer = Timer(copiedMessageTime, () {
+      if (_stage == AppStage.copied) _setStage(AppStage.frozen);
+    });
+  }
+
+  /// Reported by the SCAN AGAIN button. Goes back to the live camera.
+  Future<void> scanAgain() async {
+    if (_stage != AppStage.copied && _stage != AppStage.frozen) return;
+    if (_justCopied) return;
+    _endCopied();
+    unawaited(_speech.stop().catchError((Object _) {}));
+
+    try {
+      await _runCamera(_camera.resume);
+    } catch (error) {
+      if (kDebugMode) debugPrint('CamCopy: could not resume the camera: $error');
+      _setStage(AppStage.error);
+      return;
+    }
+    if (!_disposed && !_hidden) _goLive();
+  }
+
   // ---------------------------------------------------------------------------
   // Warm-up and camera
 
@@ -165,7 +253,33 @@ class AppController extends ChangeNotifier {
   /// allowed the camera on an earlier launch, start it too. The permission
   /// prompt waits until after the opening screen.
   Future<void> _warmUp() async {
-    await Future.wait<void>([_warmUpReader(), _warmUpCamera()]);
+    await Future.wait<void>([_warmUpReader(), _warmUpCamera(), _warmUpSpeech()]);
+  }
+
+  Future<void> _warmUpSpeech() async {
+    try {
+      await _speech.warmUp();
+    } catch (error) {
+      // The voice is prepared on first use instead.
+      if (kDebugMode) debugPrint('CamCopy: voice warm-up failed: $error');
+    }
+  }
+
+  Future<void> _sayQuietly(String words) async {
+    try {
+      await _speech.say(words);
+    } catch (error) {
+      // No voice installed: the message and the buzz still confirm the copy.
+      if (kDebugMode) debugPrint('CamCopy: could not speak: $error');
+    }
+  }
+
+  void _endCopied() {
+    _copiedTimer?.cancel();
+    _copiedTimer = null;
+    _justCopiedTimer?.cancel();
+    _justCopiedTimer = null;
+    _justCopied = false;
   }
 
   Future<void> _warmUpReader() async {
@@ -317,7 +431,14 @@ class AppController extends ChangeNotifier {
     _visit++;
     _text = '';
     _tracker.clear();
-    if (_isLive || _stage == AppStage.error) {
+    _endCopied();
+    unawaited(_speech.stop().catchError((Object _) {}));
+    // A held picture cannot survive the camera closing, so coming back
+    // always starts a fresh scan. The copied text is safe on the clipboard.
+    if (_isLive ||
+        _stage == AppStage.frozen ||
+        _stage == AppStage.copied ||
+        _stage == AppStage.error) {
       _setStage(AppStage.starting);
     }
     unawaited(_stopCamera());
@@ -354,9 +475,11 @@ class AppController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _endCopied();
     _lifecycle.dispose();
     unawaited(_camera.stop());
     unawaited(_reader.close());
+    unawaited(_speech.stop().catchError((Object _) {}));
     super.dispose();
   }
 }
