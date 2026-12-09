@@ -7,6 +7,15 @@
         android:name="android.hardware.camera"
         android:required="true" />
 
+    <!-- No internet: CamCopy works fully offline and nothing leaves the
+         phone. Debug builds keep internet for Flutter's development tools. -->
+    <uses-permission
+        android:name="android.permission.INTERNET"
+        tools:node="remove" />
+    <uses-permission
+        android:name="android.permission.ACCESS_NETWORK_STATE"
+        tools:node="remove" />
+
     <!-- Not used by CamCopy. Removed in case a library adds them. -->
     <uses-permission
         android:name="android.permission.RECORD_AUDIO"

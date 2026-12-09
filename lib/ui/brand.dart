@@ -10,6 +10,9 @@ abstract final class Brand {
   /// Near-black used for text on light panels.
   static const Color ink = Color(0xFF101418);
 
+  /// Warm near-white for the text panel, easy on the eyes in sunlight.
+  static const Color paper = Color(0xFFFBF9F4);
+
   /// Light red that stays readable on navy.
   static const Color alert = Color(0xFFFFB4AB);
 
