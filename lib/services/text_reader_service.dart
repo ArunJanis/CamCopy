@@ -5,6 +5,25 @@ import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart
 
 import 'camera_service.dart';
 
+/// The kinds of writing the text reader knows.
+enum TextScript {
+  /// English, German, French, Spanish, Indonesian, Vietnamese and other
+  /// languages written with the Latin alphabet.
+  latin,
+
+  /// Chinese.
+  chinese,
+
+  /// Hindi, Marathi and Nepali.
+  devanagari,
+
+  /// Japanese.
+  japanese,
+
+  /// Korean.
+  korean,
+}
+
 /// One word found in a picture.
 class FoundWord {
   const FoundWord(this.text, this.box);
@@ -18,7 +37,12 @@ class FoundWord {
 
 /// One block of text found in a picture.
 class FoundText {
-  const FoundText(this.text, this.box, {this.words = const []});
+  const FoundText(
+    this.text,
+    this.box, {
+    this.words = const [],
+    this.languages = const [],
+  });
 
   final String text;
 
@@ -29,22 +53,39 @@ class FoundText {
   /// The words of the block, line by line, in reading order. Empty when not
   /// known.
   final List<FoundWord> words;
+
+  /// Codes of the languages the reader recognised in the block, such as
+  /// "de". Empty when it recognised none.
+  final List<String> languages;
 }
 
 /// Thin wrapper around Google ML Kit's on-device text recognition.
-/// Works fully offline: the recognition model ships inside the app.
+/// Works fully offline: the recognition models ship inside the app.
 /// Nothing outside this file talks to ML Kit directly.
 class TextReaderService {
-  TextRecognizer? _recognizer;
+  /// One reader for each kind of writing, loaded the first time it is
+  /// needed and then kept: loading one takes longer than a read, and the app
+  /// keeps trying the other kinds of writing now and then.
+  final Map<TextScript, TextRecognizer> _loaded = {};
 
-  TextRecognizer get _reader =>
-      _recognizer ??= TextRecognizer(script: TextRecognitionScript.latin);
+  TextRecognizer _readerFor(TextScript script) =>
+      _loaded.putIfAbsent(script, () => _create(script));
 
-  /// Loads the recognition model so the first real read is quick.
-  Future<void> warmUp() async {
+  static TextRecognizer _create(TextScript script) => TextRecognizer(
+    script: switch (script) {
+      TextScript.latin => TextRecognitionScript.latin,
+      TextScript.chinese => TextRecognitionScript.chinese,
+      TextScript.devanagari => TextRecognitionScript.devanagiri,
+      TextScript.japanese => TextRecognitionScript.japanese,
+      TextScript.korean => TextRecognitionScript.korean,
+    },
+  );
+
+  /// Loads the model for [script] so the first real read is quick.
+  Future<void> warmUp(TextScript script) async {
     const side = 96;
     final blank = Uint8List(side * side * 3 ~/ 2);
-    await _reader.processImage(
+    await _readerFor(script).processImage(
       InputImage.fromBytes(
         bytes: blank,
         metadata: InputImageMetadata(
@@ -57,13 +98,13 @@ class TextReaderService {
     );
   }
 
-  /// Reads all text blocks in [frame].
-  Future<List<FoundText>> read(CameraFrame frame) async {
+  /// Reads all text blocks in [frame], as writing of the kind [script].
+  Future<List<FoundText>> read(CameraFrame frame, TextScript script) async {
     final rotation =
         InputImageRotationValue.fromRawValue(frame.rotation) ??
         InputImageRotation.rotation0deg;
 
-    final result = await _reader.processImage(
+    final result = await _readerFor(script).processImage(
       InputImage.fromBytes(
         bytes: frame.nv21,
         metadata: InputImageMetadata(
@@ -97,14 +138,20 @@ class TextReaderService {
               for (final word in line.elements)
                 FoundWord(word.text, inPicture(word.boundingBox)),
           ],
+          languages: [
+            for (final language in block.recognizedLanguages)
+              if (language.isNotEmpty && language != 'und') language,
+          ],
         ),
     ];
   }
 
-  /// Frees the recognition model.
+  /// Frees every loaded model.
   Future<void> close() async {
-    final recognizer = _recognizer;
-    _recognizer = null;
-    await recognizer?.close();
+    final readers = _loaded.values.toList();
+    _loaded.clear();
+    for (final reader in readers) {
+      await reader.close();
+    }
   }
 }

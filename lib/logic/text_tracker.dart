@@ -46,7 +46,12 @@ class TextTracker {
       ..sort(_readingOrder);
     return [
       for (final block in shown)
-        FoundText(block.text, block.box, words: block.words),
+        FoundText(
+          block.text,
+          block.box,
+          words: block.words,
+          languages: block.languages,
+        ),
     ];
   }
 
@@ -95,13 +100,17 @@ class _Block {
   _Block(FoundText reading)
     : text = reading.text,
       box = reading.box,
-      words = reading.words;
+      words = reading.words,
+      languages = reading.languages;
 
   String text;
   Rect box;
 
   /// The words from the latest read, with where each one was seen.
   List<FoundWord> words;
+
+  /// The languages recognised in the latest read.
+  List<String> languages;
   bool confirmed = false;
   int missed = 0;
 
@@ -111,6 +120,7 @@ class _Block {
   void see(FoundText reading) {
     box = reading.box;
     words = reading.words;
+    if (reading.languages.isNotEmpty) languages = reading.languages;
     missed = 0;
     final latest = reading.text;
 

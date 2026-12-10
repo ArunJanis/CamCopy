@@ -161,6 +161,19 @@ class CameraService {
     }
   }
 
+  /// Turns the phone's light on or off. Returns false when the phone has no
+  /// light or refuses.
+  Future<bool> setTorch(bool on) async {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return false;
+    try {
+      await controller.setFlashMode(on ? FlashMode.torch : FlashMode.off);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// The live camera picture, or an empty box when the camera is not running.
   Widget buildPreview() {
     final controller = _controller;

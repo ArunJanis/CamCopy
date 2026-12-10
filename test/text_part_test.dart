@@ -83,4 +83,12 @@ void main() {
   test('cannot outline a word whose place is not known', () {
     expect(TextPart.outlineOf(const [PartWord('Call')]), isNull);
   });
+
+  test('keeps the language the reader recognised in the block', () {
+    final german = FoundText('Zweimal täglich', box, languages: ['de']);
+    expect(TextPart.fromBlock(german)!.language, 'de');
+
+    final unknown = FoundText('Zweimal täglich', box);
+    expect(TextPart.fromBlock(unknown)!.language, isNull);
+  });
 }

@@ -7,9 +7,11 @@ import '../logic/app_controller.dart';
 import '../logic/quick_picks.dart';
 import '../logic/text_part.dart';
 import 'brand.dart';
+import 'settings_screen.dart';
 import 'widgets/big_button.dart';
 
-/// Main screen: the camera picture with a gold frame, a light panel listing
+/// Main screen: a navy bar with LIGHT and SETTINGS, the camera picture with
+/// a gold frame, a light panel listing
 /// the parts of text found inside the frame, and one big button under it:
 /// COPY ALL while scanning, SCAN AGAIN once text has been copied. Tapping
 /// one part in the panel copies just that part. Once text is copied, other
@@ -37,8 +39,12 @@ class CameraScreen extends StatelessWidget {
       );
     } else if (previewSize != null) {
       final choosing = stage == AppStage.choosing;
+      final captured = stage == AppStage.captured;
       final held =
-          stage == AppStage.copied || stage == AppStage.frozen || choosing;
+          captured ||
+          stage == AppStage.copied ||
+          stage == AppStage.frozen ||
+          choosing;
       final canCopy = stage == AppStage.textFound;
       final afterCopy = stage == AppStage.copied || stage == AppStage.frozen;
       final picked = controller.pickedRange;
@@ -51,6 +57,13 @@ class CameraScreen extends StatelessWidget {
       ];
       body = Column(
         children: [
+          _TopBar(
+            lightOn: controller.lightOn,
+            onLight: controller.canUseLight ? controller.toggleLight : null,
+            onSettings: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(builder: (_) => const SettingsScreen()),
+            ),
+          ),
           Expanded(
             child: Stack(
               fit: StackFit.expand,
@@ -70,7 +83,13 @@ class CameraScreen extends StatelessWidget {
             ),
           ),
           _BottomArea(
-            panel: choosing
+            panel: captured
+                ? _CapturedPanel(
+                    pieces: controller.others,
+                    reading: controller.readingPicture,
+                    onTapPiece: controller.addOther,
+                  )
+                : choosing
                 ? _WordPicker(
                     words: controller.choiceWords,
                     picked: picked,
@@ -93,6 +112,11 @@ class CameraScreen extends StatelessWidget {
                         : null,
                     others: controller.others,
                     onTapOther: afterCopy ? controller.addOther : null,
+                    readingAloud: controller.readingAloud,
+                    onReadAloud: afterCopy ? controller.readAloud : null,
+                    noVoiceMessage: controller.noVoice
+                        ? _noVoiceMessage(controller.noVoiceLanguage)
+                        : null,
                     onTouch: controller.touchingPanel,
                   ),
             button: choosing
@@ -123,10 +147,25 @@ class CameraScreen extends StatelessWidget {
                     kind: BigButtonKind.plain,
                     onPressed: controller.scanAgain,
                   )
-                : BigButton(
-                    label: 'COPY ALL',
-                    icon: Icons.content_copy_rounded,
-                    onPressed: canCopy ? controller.copyAll : null,
+                : Row(
+                    children: [
+                      Expanded(
+                        child: BigButton(
+                          label: 'CAPTURE',
+                          kind: BigButtonKind.plain,
+                          onPressed: controller.canCapture
+                              ? controller.capture
+                              : null,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: BigButton(
+                          label: 'COPY ALL',
+                          onPressed: canCopy ? controller.copyAll : null,
+                        ),
+                      ),
+                    ],
                   ),
           ),
         ],
@@ -136,6 +175,127 @@ class CameraScreen extends StatelessWidget {
     }
 
     return Scaffold(backgroundColor: Brand.navy, body: body);
+  }
+
+  /// Tells the user the phone has no voice for [language], such as
+  /// "German", and how to add one.
+  static String _noVoiceMessage(String? language) {
+    final missing = language == null
+        ? 'This phone has no voice for this language yet.'
+        : 'This phone has no $language voice yet.';
+    return '$missing To add one, open the phone’s Settings and search for '
+        '“Text-to-speech”.';
+  }
+}
+
+/// Navy bar above the camera picture: the LIGHT button on the left while
+/// scanning, and the SETTINGS button on the right.
+class _TopBar extends StatelessWidget {
+  const _TopBar({
+    required this.lightOn,
+    required this.onLight,
+    required this.onSettings,
+  });
+
+  final bool lightOn;
+
+  /// Turns the light on or off, or null when the light is not offered.
+  final VoidCallback? onLight;
+  final VoidCallback onSettings;
+
+  @override
+  Widget build(BuildContext context) {
+    final onLight = this.onLight;
+    return ColoredBox(
+      color: Brand.navy,
+      child: SafeArea(
+        bottom: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+          child: Row(
+            children: [
+              if (onLight != null)
+                _BarButton(
+                  icon: lightOn
+                      ? Icons.flashlight_on_rounded
+                      : Icons.flashlight_off_rounded,
+                  label: 'LIGHT',
+                  spoken: lightOn ? 'Light, on' : 'Light, off',
+                  active: lightOn,
+                  onPressed: onLight,
+                ),
+              const Spacer(),
+              _BarButton(
+                icon: Icons.settings_rounded,
+                label: 'SETTINGS',
+                spoken: 'Settings',
+                active: false,
+                onPressed: onSettings,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// A button in the top bar, with an icon and a word. Gold while [active].
+class _BarButton extends StatelessWidget {
+  const _BarButton({
+    required this.icon,
+    required this.label,
+    required this.spoken,
+    required this.active,
+    required this.onPressed,
+  });
+
+  final IconData icon;
+  final String label;
+
+  /// What a screen reader says for it.
+  final String spoken;
+  final bool active;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final foreground = active ? Brand.navy : Brand.white;
+    return Semantics(
+      button: true,
+      label: spoken,
+      excludeSemantics: true,
+      child: Material(
+        color: active ? Brand.gold : Brand.navyRaised,
+        borderRadius: BorderRadius.circular(14),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onPressed,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 64, minWidth: 64),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(icon, size: 28, color: foreground),
+                  const SizedBox(width: 8),
+                  Text(
+                    label,
+                    style: TextStyle(
+                      color: foreground,
+                      fontSize: 20,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 1,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 
@@ -269,7 +429,6 @@ class _CameraAreaState extends State<_CameraArea> {
   @override
   Widget build(BuildContext context) {
     final picture = widget.previewSize;
-    final topInset = MediaQuery.paddingOf(context).top;
     final onTapAt = widget.onTapAt;
     final choices = widget.choices;
     final ring = onTapAt == null ? null : _ringAt;
@@ -280,7 +439,7 @@ class _CameraAreaState extends State<_CameraArea> {
         final fit = _CoverFit(picture, area);
         final frame = Rect.fromLTRB(
           _frameGap,
-          topInset + _frameGap,
+          _frameGap,
           area.width - _frameGap,
           area.height - _frameGap,
         );
@@ -531,6 +690,9 @@ class _TextPanel extends StatelessWidget {
     required this.onChooseWords,
     required this.others,
     required this.onTapOther,
+    required this.readingAloud,
+    required this.onReadAloud,
+    required this.noVoiceMessage,
     required this.onTouch,
   });
 
@@ -556,16 +718,35 @@ class _TextPanel extends StatelessWidget {
   /// Called with the position in [others] of the writing tapped.
   final ValueChanged<int>? onTapOther;
 
+  /// True while the copied text is being read out loud.
+  final bool readingAloud;
+
+  /// Starts or stops reading out loud, or null when it is not offered.
+  final VoidCallback? onReadAloud;
+
+  /// Explains how to add a voice, when the phone has none for the language
+  /// of the copied text. Null otherwise.
+  final String? noVoiceMessage;
+
   /// Called when a finger goes onto the list and when the last one leaves.
   final ValueChanged<bool> onTouch;
 
+  /// With more parts than this while scanning, the panel suggests CAPTURE.
+  static const int _manyParts = 3;
+
+  /// The panel's height on a screen [screenHeight] tall. The same whatever
+  /// it shows, so the camera picture above it never jumps.
+  static double heightFor(double screenHeight) =>
+      math.min(math.max(screenHeight * 0.26, 150.0), 320.0);
+
   @override
   Widget build(BuildContext context) {
-    final screenHeight = MediaQuery.sizeOf(context).height;
-    final height = math.min(math.max(screenHeight * 0.26, 150.0), 320.0);
+    final height = heightFor(MediaQuery.sizeOf(context).height);
     final onTapPart = this.onTapPart;
     final onChooseWords = this.onChooseWords;
     final onTapOther = this.onTapOther;
+    final onReadAloud = this.onReadAloud;
+    final noVoiceMessage = this.noVoiceMessage;
 
     final Widget content;
     if (parts.isEmpty) {
@@ -583,8 +764,24 @@ class _TextPanel extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (!copied && parts.length > 1)
+              if (!copied && parts.length > _manyParts)
+                const _PanelHeading(
+                  'Lots of writing here. Press CAPTURE, then tap the part '
+                  'you want on the picture.',
+                )
+              else if (!copied && parts.length > 1)
                 const _PanelHeading('To copy just one part, tap it.'),
+              if (noVoiceMessage != null) _PanelHeading(noVoiceMessage),
+              if (onReadAloud != null) ...[
+                _PanelButton(
+                  icon: readingAloud
+                      ? Icons.stop_circle_rounded
+                      : Icons.volume_up_rounded,
+                  label: readingAloud ? 'STOP READING' : 'READ ALOUD',
+                  onPressed: onReadAloud,
+                ),
+                const SizedBox(height: 12),
+              ],
               for (final (index, part) in parts.indexed) ...[
                 if (index > 0) const SizedBox(height: 10),
                 _PartRow(
@@ -595,7 +792,11 @@ class _TextPanel extends StatelessWidget {
               ],
               if (onChooseWords != null) ...[
                 const SizedBox(height: 12),
-                _ChooseWordsButton(onPressed: onChooseWords),
+                _PanelButton(
+                  icon: Icons.touch_app_rounded,
+                  label: 'CHOOSE WORDS',
+                  onPressed: onChooseWords,
+                ),
               ],
               if (others.isNotEmpty) ...[
                 const SizedBox(height: 18),
@@ -616,6 +817,63 @@ class _TextPanel extends StatelessWidget {
     }
 
     return _PanelBox(height: height, child: content);
+  }
+}
+
+/// The panel while a captured picture is held: every piece of writing in
+/// it, ready to copy with one tap, here or on the picture.
+class _CapturedPanel extends StatelessWidget {
+  const _CapturedPanel({
+    required this.pieces,
+    required this.reading,
+    required this.onTapPiece,
+  });
+
+  final List<String> pieces;
+
+  /// True while the picture is still being read.
+  final bool reading;
+
+  /// Called with the position in [pieces] of the piece tapped.
+  final ValueChanged<int> onTapPiece;
+
+  @override
+  Widget build(BuildContext context) {
+    final height = _TextPanel.heightFor(MediaQuery.sizeOf(context).height);
+
+    final Widget content;
+    if (reading) {
+      content = const _PanelHint('Reading the picture…');
+    } else if (pieces.isEmpty) {
+      content = const _PanelHint(
+        'No writing found in this picture. Press SCAN AGAIN to try again.',
+      );
+    } else {
+      content = SingleChildScrollView(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const _PanelHeading(
+              'Tap the writing you want on the picture, or here.',
+            ),
+            for (final (index, piece) in pieces.indexed) ...[
+              if (index > 0) const SizedBox(height: 10),
+              _PartRow(
+                text: piece,
+                kind: _RowKind.copy,
+                onTap: () => onTapPiece(index),
+              ),
+            ],
+          ],
+        ),
+      );
+    }
+
+    return _PanelBox(
+      height: height,
+      child: Semantics(liveRegion: true, child: content),
+    );
   }
 }
 
@@ -668,17 +926,23 @@ class _PanelHeading extends StatelessWidget {
   }
 }
 
-/// Navy button under the copied text that opens the word picker.
-class _ChooseWordsButton extends StatelessWidget {
-  const _ChooseWordsButton({required this.onPressed});
+/// Navy button inside the text panel, such as READ ALOUD.
+class _PanelButton extends StatelessWidget {
+  const _PanelButton({
+    required this.icon,
+    required this.label,
+    required this.onPressed,
+  });
 
+  final IconData icon;
+  final String label;
   final VoidCallback onPressed;
 
   @override
   Widget build(BuildContext context) {
     return Semantics(
       button: true,
-      label: 'Choose words',
+      label: label,
       excludeSemantics: true,
       child: Material(
         color: Brand.navy,
@@ -688,18 +952,18 @@ class _ChooseWordsButton extends StatelessWidget {
           onTap: onPressed,
           child: ConstrainedBox(
             constraints: const BoxConstraints(minHeight: _PartRow.minHeight),
-            child: const Padding(
-              padding: EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Icon(Icons.touch_app_rounded, size: 30, color: Brand.gold),
-                  SizedBox(width: 12),
+                  Icon(icon, size: 30, color: Brand.gold),
+                  const SizedBox(width: 12),
                   Flexible(
                     child: Text(
-                      'CHOOSE WORDS',
+                      label,
                       textAlign: TextAlign.center,
-                      style: TextStyle(
+                      style: const TextStyle(
                         color: Brand.white,
                         fontSize: 22,
                         fontWeight: FontWeight.w800,
@@ -965,7 +1229,8 @@ class _PanelHint extends StatelessWidget {
 
 /// What a row of the text panel stands for.
 enum _RowKind {
-  /// While scanning: tapping copies just this part.
+  /// While scanning, or on a captured picture: tapping copies just this
+  /// part.
   copy,
 
   /// After a copy: this part is copied. Gold edge and a tick.

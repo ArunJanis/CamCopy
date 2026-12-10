@@ -26,11 +26,27 @@ class PartWord {
 /// One part of the text in the panel: a cleaned block of writing, where it
 /// sits in the picture, and its words.
 class TextPart {
-  const TextPart(this.text, this.box, this.words, {this.outline});
+  const TextPart(
+    this.text,
+    this.box,
+    this.words, {
+    this.outline,
+    this.language,
+  });
 
   /// A part made of [words], with lines broken where the words say.
-  TextPart.ofWords(List<PartWord> words, Rect box, {List<Rect>? outline})
-    : this(joinWords(words), box, words, outline: outline);
+  TextPart.ofWords(
+    List<PartWord> words,
+    Rect box, {
+    List<Rect>? outline,
+    String? language,
+  }) : this(
+         joinWords(words),
+         box,
+         words,
+         outline: outline,
+         language: language,
+       );
 
   /// Cleans one block found in the picture. Null when nothing readable is
   /// left. Each word gets its place in the picture when the reader's words
@@ -48,7 +64,7 @@ class TextPart {
               : const [],
           startsLine: word.startsLine,
         ),
-    ], block.box);
+    ], block.box, language: block.languages.firstOrNull);
   }
 
   final String text;
@@ -61,6 +77,10 @@ class TextPart {
   /// Boxes that outline just this text on the picture, when it is only some
   /// of the words of a block. Null when [box] outlines it.
   final List<Rect>? outline;
+
+  /// Code of the language the text reader recognised in this writing, such
+  /// as "de". Null when it recognised none.
+  final String? language;
 
   /// The boxes to outline this part with on the picture.
   List<Rect> get outlineBoxes => outline ?? [box];

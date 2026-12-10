@@ -7,10 +7,13 @@ import 'package:flutter/widgets.dart';
 import '../services/camera_service.dart';
 import '../services/clipboard_service.dart';
 import '../services/permission_service.dart';
+import '../services/settings_service.dart';
 import '../services/speech_service.dart';
 import '../services/text_reader_service.dart';
 import '../services/vibration_service.dart';
 import 'quick_picks.dart';
+import 'reading_language.dart';
+import 'script_finder.dart';
 import 'text_part.dart';
 import 'text_tracker.dart';
 
@@ -27,6 +30,10 @@ enum AppStage {
 
   /// Camera running, readable text shown in the panel.
   textFound,
+
+  /// The user pressed CAPTURE: the camera picture is held still and nothing
+  /// is copied yet. The user taps the writing they want on the picture.
+  captured,
 
   /// Text was copied; the camera picture is held still and the copied text
   /// stays in the panel until the user scans again.
@@ -54,6 +61,9 @@ class AppController extends ChangeNotifier {
     ClipboardService? clipboard,
     SpeechService? speech,
     VibrationService? vibration,
+    SettingsService? settings,
+    Locale Function()? phoneLocale,
+    this.findScripts = true,
     this.minOpeningTime = const Duration(milliseconds: 1500),
     this.maxOpeningTime = const Duration(seconds: 3),
     this.readInterval = const Duration(milliseconds: 500),
@@ -63,7 +73,11 @@ class AppController extends ChangeNotifier {
        _reader = reader ?? TextReaderService(),
        _clipboard = clipboard ?? ClipboardService(),
        _speech = speech ?? SpeechService(),
-       _vibration = vibration ?? VibrationService() {
+       _vibration = vibration ?? VibrationService(),
+       _settings = settings ?? SettingsService(),
+       _phoneLocale =
+           phoneLocale ??
+           (() => WidgetsBinding.instance.platformDispatcher.locale) {
     _lifecycle = AppLifecycleListener(onHide: _onHidden, onShow: _onShown);
   }
 
@@ -73,7 +87,19 @@ class AppController extends ChangeNotifier {
   final ClipboardService _clipboard;
   final SpeechService _speech;
   final VibrationService _vibration;
+  final SettingsService _settings;
+  final Locale Function() _phoneLocale;
   late final AppLifecycleListener _lifecycle;
+
+  // Where the user's choices are kept on the phone.
+  static const String _slowKey = 'slowSpeech';
+  static const String _sayCopiedKey = 'sayCopied';
+  static const String _vibrateKey = 'vibrate';
+
+  /// When true, the app works out by itself which kind of writing is in
+  /// front of the camera. When false, it reads only the writing of the
+  /// phone's own language.
+  final bool findScripts;
 
   /// Once the logo is on screen, it stays at least this long.
   final Duration minOpeningTime;
@@ -95,6 +121,9 @@ class AppController extends ChangeNotifier {
 
   /// At most this many other pieces of writing are offered after a copy.
   static const int _mostOthers = 12;
+
+  /// At most this many pieces of writing are offered on a captured picture.
+  static const int _mostPieces = 30;
 
   /// Writing may poke out of the gold frame by this much, as a share of the
   /// picture, and still count as inside. Allows for the frame and the text
@@ -132,8 +161,21 @@ class AppController extends ChangeNotifier {
   /// True while the reader may take a new picture.
   bool _readyToRead = true;
 
+  /// The latest camera picture, kept so CAPTURE can read exactly the
+  /// picture it holds still.
+  CameraFrame? _latestFrame;
+
+  /// True while the captured picture is being read.
+  bool _readingCapture = false;
+
   /// Follows each block of text from read to read, so the panel is steady.
   final TextTracker _tracker = TextTracker();
+
+  /// The phone's own language, for saying "Copied".
+  ReadingLanguage _phoneLanguage = ReadingLanguage.english;
+
+  /// Works out which kind of writing is in front of the camera.
+  ScriptFinder _scripts = ScriptFinder();
 
   /// Debug builds only: block count from the last read, to log changes.
   int _lastFoundCount = -1;
@@ -156,9 +198,10 @@ class AppController extends ChangeNotifier {
   /// True while the text is being put on the clipboard.
   bool _copying = false;
 
-  /// True for a moment after a copy, while SCAN AGAIN ignores taps.
-  bool _justCopied = false;
-  Timer? _justCopiedTimer;
+  /// True for a moment after a copy or a capture, while SCAN AGAIN ignores
+  /// taps.
+  bool _justPressed = false;
+  Timer? _justPressedTimer;
 
   /// While choosing: every word of the copied text, in reading order.
   List<PartWord> _choice = const [];
@@ -173,6 +216,26 @@ class AppController extends ChangeNotifier {
   /// while the app waits for it.
   int? _pickFrom;
   int? _pickTo;
+
+  // The user's choices in Settings.
+  bool _slowSpeech = false;
+  bool _sayCopied = true;
+  bool _vibrate = true;
+
+  /// After READ ALOUD failed because the phone has no voice for the
+  /// language of the copied text: that language's code, until the next
+  /// copy or scan. Null otherwise.
+  String? _noVoiceFor;
+
+  /// True while the copied text is being read out loud.
+  bool _readingAloud = false;
+
+  /// Goes up by one each time reading out loud starts, so an earlier
+  /// reading that ends late does not change the button back.
+  int _readingRun = 0;
+
+  /// True while the phone's light is on.
+  bool _lightOn = false;
 
   // ---------------------------------------------------------------------------
   // What the screens read
@@ -202,13 +265,22 @@ class AppController extends ChangeNotifier {
       _afterCopy ? [for (final part in _parts) part.box] : const [];
 
   /// After a copy: other writing in the picture that can be added to the
-  /// copy, in reading order. Empty at other times.
-  List<String> get others =>
-      _afterCopy ? [for (final piece in _others) piece.text] : const [];
+  /// copy. On a captured picture: all the writing that can be copied. In
+  /// reading order. Empty at other times.
+  List<String> get others => _afterCopy || _stage == AppStage.captured
+      ? [for (final piece in _others) piece.text]
+      : const [];
 
   /// Where each piece of [others] sits in the picture, in the same order.
-  List<Rect> get otherBoxes =>
-      _afterCopy ? [for (final piece in _others) piece.box] : const [];
+  List<Rect> get otherBoxes => _afterCopy || _stage == AppStage.captured
+      ? [for (final piece in _others) piece.box]
+      : const [];
+
+  /// True while CAPTURE can be pressed: while the camera is live.
+  bool get canCapture => _isLive;
+
+  /// True while a captured picture is being read.
+  bool get readingPicture => _stage == AppStage.captured && _readingCapture;
 
   /// True when the copied text has more than one word, so the user can
   /// choose words from it.
@@ -239,6 +311,35 @@ class AppController extends ChangeNotifier {
   /// a little further away.
   bool get writingCutOff => _writingCutOff;
 
+  /// True when READ ALOUD speaks slowly, chosen in Settings.
+  bool get slowSpeech => _slowSpeech;
+
+  /// True when "Copied" is said out loud after a copy, chosen in Settings.
+  bool get sayCopied => _sayCopied;
+
+  /// True when the phone buzzes after a copy, chosen in Settings.
+  bool get vibrate => _vibrate;
+
+  /// True while the copied text is being read out loud.
+  bool get readingAloud => _readingAloud;
+
+  /// True when READ ALOUD could not start because the phone has no voice
+  /// for the language of the copied text.
+  bool get noVoice => _noVoiceFor != null;
+
+  /// When [noVoice] is true: the English name of the language with no
+  /// voice, such as "German". Null when the app does not know it by name.
+  String? get noVoiceLanguage {
+    final code = _noVoiceFor;
+    return code == null ? null : ReadingLanguage.find(code)?.englishName;
+  }
+
+  /// True while the phone's light is on.
+  bool get lightOn => _lightOn;
+
+  /// True when the light can be switched: while the camera is live.
+  bool get canUseLight => _isLive;
+
   /// Camera picture size in portrait, or null while the camera is not running.
   Size? get previewSize => _camera.previewSize;
 
@@ -255,7 +356,9 @@ class AppController extends ChangeNotifier {
     if (_started) return;
     _started = true;
 
-    final warmUp = _warmUpSafely();
+    _phoneLanguage = ReadingLanguage.forLocale(_phoneLocale());
+    _scripts = ScriptFinder(start: _phoneLanguage.script);
+    final warmUp = _loadSettings().then((_) => _warmUpSafely());
 
     final shown = await _openingShown.future
         .then((_) => true)
@@ -322,11 +425,49 @@ class AppController extends ChangeNotifier {
     );
   }
 
+  /// Reported by the CAPTURE button. Holds the picture still and reads it
+  /// once more, so every piece of writing in it can be tapped. Nothing is
+  /// copied until the user taps one.
+  Future<void> capture() async {
+    if (!_isLive) return;
+    final frame = _latestFrame;
+    final visit = _visit;
+    _parts = const [];
+    // Shown at once; replaced by a fresh read of the held picture, which
+    // matches it exactly even if the phone moved since the last read.
+    _others = frame == null ? _piecesIn(_lastFound) : const [];
+    _readingCapture = frame != null;
+    _stage = AppStage.captured;
+    notifyListeners();
+    _guardAgainstDoubleTap();
+    unawaited(
+      _runCamera(_camera.pause).catchError((Object error) {
+        if (kDebugMode) debugPrint('CamCopy: could not hold the picture: $error');
+      }),
+    );
+    if (frame == null) return;
+
+    var found = _lastFound;
+    try {
+      found = await _reader.read(frame, _scripts.current);
+    } catch (error) {
+      if (kDebugMode) debugPrint('CamCopy: could not read the capture: $error');
+    }
+    if (visit != _visit || _disposed || _stage != AppStage.captured) return;
+    _others = _piecesIn(found);
+    _readingCapture = false;
+    if (kDebugMode) {
+      debugPrint('CamCopy: captured picture has ${_others.length} pieces');
+    }
+    notifyListeners();
+  }
+
   /// Reported when the user taps other writing on the held picture, or in
   /// the list under the copied text. Adds piece [index] of [others] to the
-  /// copy, in reading order.
+  /// copy, in reading order. On a captured picture, copies just that piece.
   Future<void> addOther(int index) async {
-    if (!_canChangeCopy || index < 0 || index >= _others.length) return;
+    final canAdd = _canChangeCopy || _stage == AppStage.captured;
+    if (!canAdd || index < 0 || index >= _others.length) return;
     final parts = _inReadingOrder([..._parts, _others[index]]);
     await _copy(
       text: _joinParts(parts),
@@ -353,9 +494,10 @@ class AppController extends ChangeNotifier {
   /// word of the copied text as a big button, with phone numbers, amounts
   /// and dates ready to copy on their own.
   void chooseWords() {
-    if (!canChooseWords || _justCopied) return;
+    if (!canChooseWords || _justPressed) return;
     _copiedTimer?.cancel();
     _copiedTimer = null;
+    _stopReadingAloud();
     _choice = [
       for (final part in _parts)
         for (final (index, word) in part.words.indexed)
@@ -394,7 +536,14 @@ class AppController extends ChangeNotifier {
     final boxes = _boxesOf(range.first, range.last);
     await _copy(
       text: TextPart.joinWords(words),
-      parts: [TextPart.ofWords(words, _around(boxes), outline: boxes)],
+      parts: [
+        TextPart.ofWords(
+          words,
+          _around(boxes),
+          outline: boxes,
+          language: _languageOfChoice(range.first, range.last),
+        ),
+      ],
       others: _others,
     );
   }
@@ -409,11 +558,16 @@ class AppController extends ChangeNotifier {
     final box = _around(boxes);
     // A pick usually covers whole words, but can be part of one, such as
     // the number in "Ph:9876543210".
+    final language = _languageOfChoice(pick.first, pick.last);
     final part = pick.text == TextPart.joinWords(words)
-        ? TextPart.ofWords(words, box, outline: boxes)
-        : TextPart(pick.text, box, [
-            PartWord(pick.text, boxes: [for (final w in words) ...w.boxes]),
-          ], outline: boxes);
+        ? TextPart.ofWords(words, box, outline: boxes, language: language)
+        : TextPart(
+            pick.text,
+            box,
+            [PartWord(pick.text, boxes: [for (final w in words) ...w.boxes])],
+            outline: boxes,
+            language: language,
+          );
     await _copy(text: pick.text, parts: [part], others: _others);
   }
 
@@ -425,10 +579,83 @@ class AppController extends ChangeNotifier {
     _setStage(AppStage.frozen);
   }
 
+  /// Reported by the READ ALOUD button after a copy. Reads the copied text
+  /// out loud in its own language, or stops if it is already reading.
+  Future<void> readAloud() async {
+    if (_readingAloud) {
+      _stopReadingAloud();
+      notifyListeners();
+      return;
+    }
+    if (!_afterCopy || _parts.isEmpty) return;
+
+    final language = _spokenLanguageOf(_parts);
+    final run = ++_readingRun;
+    _readingAloud = true;
+    _noVoiceFor = null;
+    notifyListeners();
+    var hasVoice = true;
+    try {
+      hasVoice = await _speech.say(text, language: _voiceOf(language));
+    } catch (error) {
+      if (kDebugMode) debugPrint('CamCopy: could not read aloud: $error');
+    }
+    if (run != _readingRun || !_readingAloud || _disposed) return;
+    _readingAloud = false;
+    if (!hasVoice) {
+      _noVoiceFor = language;
+      if (kDebugMode) debugPrint('CamCopy: no voice for "$language"');
+    }
+    notifyListeners();
+  }
+
+  /// Reported by the LIGHT button. Turns the phone's light on or off.
+  Future<void> toggleLight() async {
+    if (!_isLive) return;
+    final on = !_lightOn;
+    var switched = false;
+    await _runCamera(() async {
+      switched = await _camera.setTorch(on);
+    }).catchError((Object _) {});
+    if (switched && !_disposed) {
+      _lightOn = on;
+      notifyListeners();
+    }
+  }
+
+  /// Reported by Settings: READ ALOUD speaks slowly when [slow] is true.
+  Future<void> setSlowSpeech(bool slow) async {
+    if (slow == _slowSpeech) return;
+    _slowSpeech = slow;
+    notifyListeners();
+    unawaited(_save(() => _settings.writeBool(_slowKey, slow)));
+    try {
+      await _speech.setSlow(slow);
+    } catch (error) {
+      if (kDebugMode) debugPrint('CamCopy: could not set speed: $error');
+    }
+  }
+
+  /// Reported by Settings: says "Copied" out loud after a copy when [on].
+  void setSayCopied(bool on) {
+    if (on == _sayCopied) return;
+    _sayCopied = on;
+    notifyListeners();
+    unawaited(_save(() => _settings.writeBool(_sayCopiedKey, on)));
+  }
+
+  /// Reported by Settings: buzzes after a copy when [on].
+  void setVibrate(bool on) {
+    if (on == _vibrate) return;
+    _vibrate = on;
+    notifyListeners();
+    unawaited(_save(() => _settings.writeBool(_vibrateKey, on)));
+  }
+
   /// Reported by the SCAN AGAIN button. Goes back to the live camera.
   Future<void> scanAgain() async {
     if (!_isHeld) return;
-    if (_justCopied) return;
+    if (_justPressed) return;
     _endCopied();
     unawaited(_speech.stop().catchError((Object _) {}));
 
@@ -448,6 +675,7 @@ class AppController extends ChangeNotifier {
   bool get _isLive => _stage == AppStage.live || _stage == AppStage.textFound;
 
   bool get _isHeld =>
+      _stage == AppStage.captured ||
       _stage == AppStage.copied ||
       _stage == AppStage.frozen ||
       _stage == AppStage.choosing;
@@ -459,7 +687,7 @@ class AppController extends ChangeNotifier {
   /// True when the copy can be added to or taken from: after a copy, and
   /// not straight after the last change, so a shaky double tap does not undo
   /// it.
-  bool get _canChangeCopy => _afterCopy && !_justCopied;
+  bool get _canChangeCopy => _afterCopy && !_justPressed;
 
   /// Puts [text] on the clipboard, holds the picture still, and confirms
   /// with a message, a buzz and the spoken word "Copied". The panel then
@@ -485,6 +713,8 @@ class AppController extends ChangeNotifier {
 
     // The panel and the outline on the picture show exactly what went onto
     // the clipboard, even if a read finished while it was being copied.
+    _stopReadingAloud();
+    _noVoiceFor = null;
     _parts = parts;
     _others = others;
     _clearChoice();
@@ -499,12 +729,10 @@ class AppController extends ChangeNotifier {
         }),
       );
     }
-    unawaited(_vibration.buzz());
-    unawaited(_sayQuietly('Copied'));
+    if (_vibrate) unawaited(_vibration.buzz());
+    if (_sayCopied) unawaited(_sayCopiedWord());
 
-    _justCopied = true;
-    _justCopiedTimer?.cancel();
-    _justCopiedTimer = Timer(_doubleTapGuard, () => _justCopied = false);
+    _guardAgainstDoubleTap();
 
     _copiedTimer?.cancel();
     _copiedTimer = Timer(copiedMessageTime, () {
@@ -512,13 +740,70 @@ class AppController extends ChangeNotifier {
     });
   }
 
-  Future<void> _sayQuietly(String words) async {
+  /// Makes SCAN AGAIN, and changes to the copy, ignore taps for a moment,
+  /// so a shaky double tap does not undo what the first tap did.
+  void _guardAgainstDoubleTap() {
+    _justPressed = true;
+    _justPressedTimer?.cancel();
+    _justPressedTimer = Timer(_doubleTapGuard, () => _justPressed = false);
+  }
+
+  /// Says "Copied" in the phone's own language, or in English when the
+  /// phone has no voice for its own language.
+  Future<void> _sayCopiedWord() async {
+    const english = ReadingLanguage.english;
     try {
-      await _speech.say(words);
+      final language = _phoneLanguage;
+      if (await _speech.say(language.copied, language: language.voice)) return;
+      if (language == english) return;
+      await _speech.say(english.copied, language: english.voice);
     } catch (error) {
       // No voice installed: the message and the buzz still confirm the copy.
       if (kDebugMode) debugPrint('CamCopy: could not speak: $error');
     }
+  }
+
+  /// The code of the language to read [parts] out loud in: the language the
+  /// text reader recognised in most of their writing, or else the language
+  /// their kind of writing suggests.
+  String _spokenLanguageOf(List<TextPart> parts) {
+    final letters = <String, int>{};
+    for (final part in parts) {
+      final language = part.language;
+      if (language == null) continue;
+      letters[language] = (letters[language] ?? 0) + part.text.length;
+    }
+    if (letters.isNotEmpty) {
+      return letters.entries
+          .reduce((most, next) => next.value > most.value ? next : most)
+          .key;
+    }
+    return switch (ScriptFinder.mainScriptOf(_joinParts(parts))) {
+      TextScript.devanagari => 'hi',
+      TextScript.chinese => 'zh',
+      TextScript.japanese => 'ja',
+      TextScript.korean => 'ko',
+      TextScript.latin =>
+        _phoneLanguage.script == TextScript.latin ? _phoneLanguage.code : 'en',
+    };
+  }
+
+  /// The phone voice to speak [language] with, such as "de-DE" for "de".
+  static String _voiceOf(String language) =>
+      ReadingLanguage.find(language)?.voice ?? language;
+
+  /// The language of the chosen words from [first] to [last]: the one most
+  /// of the parts they come from were recognised in.
+  String? _languageOfChoice(int first, int last) {
+    final count = <String, int>{};
+    for (final part in _choiceParts.sublist(first, last + 1)) {
+      final language = part.language;
+      if (language != null) count[language] = (count[language] ?? 0) + 1;
+    }
+    if (count.isEmpty) return null;
+    return count.entries
+        .reduce((most, next) => next.value > most.value ? next : most)
+        .key;
   }
 
   /// Boxes to outline the chosen words from [first] to [last]. When the place
@@ -557,6 +842,18 @@ class AppController extends ChangeNotifier {
     return _inReadingOrder(others).take(_mostOthers).toList();
   }
 
+  /// The writing in [found] with its middle inside the frame, even if it is
+  /// cut off, cleaned and in reading order.
+  List<TextPart> _piecesIn(List<FoundText> found) {
+    final pieces = <TextPart>[];
+    for (final block in found) {
+      if (!_readingArea.contains(block.box.center)) continue;
+      final piece = TextPart.fromBlock(block);
+      if (piece != null) pieces.add(piece);
+    }
+    return _inReadingOrder(pieces).take(_mostPieces).toList();
+  }
+
   /// True when two boxes are most likely the same writing.
   static bool _samePlace(Rect a, Rect b) =>
       a.contains(b.center) || b.contains(a.center);
@@ -575,6 +872,7 @@ class AppController extends ChangeNotifier {
 
   static _Mode _modeOf(AppStage stage) => switch (stage) {
     AppStage.live || AppStage.textFound => _Mode.live,
+    AppStage.captured => _Mode.captured,
     AppStage.copied || AppStage.frozen => _Mode.afterCopy,
     AppStage.choosing => _Mode.choosing,
     _ => _Mode.other,
@@ -591,9 +889,9 @@ class AppController extends ChangeNotifier {
   void _endCopied() {
     _copiedTimer?.cancel();
     _copiedTimer = null;
-    _justCopiedTimer?.cancel();
-    _justCopiedTimer = null;
-    _justCopied = false;
+    _justPressedTimer?.cancel();
+    _justPressedTimer = null;
+    _justPressed = false;
   }
 
   // ---------------------------------------------------------------------------
@@ -609,15 +907,46 @@ class AppController extends ChangeNotifier {
   Future<void> _warmUpSpeech() async {
     try {
       await _speech.warmUp();
+      await _speech.setSlow(_slowSpeech);
     } catch (error) {
       // The voice is prepared on first use instead.
       if (kDebugMode) debugPrint('CamCopy: voice warm-up failed: $error');
     }
   }
 
+  /// Loads the user's choices.
+  Future<void> _loadSettings() async {
+    try {
+      _slowSpeech = await _settings.readBool(_slowKey) ?? false;
+      _sayCopied = await _settings.readBool(_sayCopiedKey) ?? true;
+      _vibrate = await _settings.readBool(_vibrateKey) ?? true;
+    } catch (error) {
+      // Start with the standard choices; they are saved again when changed.
+      if (kDebugMode) debugPrint('CamCopy: could not load settings: $error');
+    }
+  }
+
+  /// Saves one choice, quietly: if saving fails, the choice still holds
+  /// until the app closes.
+  Future<void> _save(Future<void> Function() write) async {
+    try {
+      await write();
+    } catch (error) {
+      if (kDebugMode) debugPrint('CamCopy: could not save a setting: $error');
+    }
+  }
+
+  /// Stops reading the copied text out loud.
+  void _stopReadingAloud() {
+    if (!_readingAloud) return;
+    _readingAloud = false;
+    _readingRun++;
+    unawaited(_speech.stop().catchError((Object _) {}));
+  }
+
   Future<void> _warmUpReader() async {
     try {
-      await _reader.warmUp();
+      await _reader.warmUp(_scripts.current);
     } catch (error) {
       // The first real read loads the reader instead, a little slower.
       if (kDebugMode) debugPrint('CamCopy: text reader warm-up failed: $error');
@@ -710,7 +1039,9 @@ class AppController extends ChangeNotifier {
   /// Called for every camera picture. Takes at most one picture per
   /// [readInterval], and none while the previous one is still being read.
   void _onFrame(CameraFrame frame) {
-    if (!_readyToRead || !_isLive || _hidden || _disposed) return;
+    if (!_isLive || _hidden || _disposed) return;
+    _latestFrame = frame;
+    if (!_readyToRead) return;
     _readyToRead = false;
     unawaited(_read(frame, _visit));
   }
@@ -718,14 +1049,40 @@ class AppController extends ChangeNotifier {
   Future<void> _read(CameraFrame frame, int visit) async {
     final earliestNext = Future<void>.delayed(readInterval);
     try {
-      final found = await _reader.read(frame);
-      if (visit == _visit && !_disposed) _offer(found);
+      final script = findScripts ? _scripts.nextScript() : _scripts.current;
+      final found = await _reader.read(frame, script);
+      if (visit == _visit && !_disposed) _take(script, found);
     } catch (error) {
       // A picture that cannot be read is skipped; the next one comes soon.
       if (kDebugMode) debugPrint('CamCopy: could not read a picture: $error');
     } finally {
       await earliestNext;
       _readyToRead = true;
+    }
+  }
+
+  /// Takes the blocks the reader for [script] found in one picture. Blocks
+  /// read with the current kind of writing go to the panel. A read with
+  /// another kind is a try: when it finds its own writing, the app reads
+  /// that kind from now on.
+  void _take(TextScript script, List<FoundText> found) {
+    final wasCurrent = script == _scripts.current;
+    final switched = _scripts.report(script, [
+      for (final block in found) block.text,
+    ]);
+    if (switched) {
+      if (kDebugMode) debugPrint('CamCopy: now reading ${script.name} writing');
+      // Blocks read with the old reader would not match the new ones.
+      _tracker.clear();
+      _offer(found);
+    } else if (wasCurrent) {
+      _offer(found);
+    } else if (kDebugMode) {
+      debugPrint(
+        'CamCopy: tried ${script.name} writing, '
+        'found ${found.length} blocks, staying with '
+        '${_scripts.current.name}',
+      );
     }
   }
 
@@ -800,6 +1157,10 @@ class AppController extends ChangeNotifier {
 
   /// Forgets everything read and copied so far, for a fresh scan.
   void _clearReading() {
+    _stopReadingAloud();
+    _noVoiceFor = null;
+    _latestFrame = null;
+    _readingCapture = false;
     _parts = const [];
     _others = const [];
     _lastFound = const [];
@@ -819,7 +1180,8 @@ class AppController extends ChangeNotifier {
     if (!kDebugMode || found == _lastFoundCount) return;
     _lastFoundCount = found;
     debugPrint(
-      'CamCopy: $found text blocks found, $inside fully inside the frame '
+      'CamCopy: $found text blocks found (${_scripts.current.name}), '
+      '$inside fully inside the frame '
       '(frame ${_readingArea.left.toStringAsFixed(2)}, '
       '${_readingArea.top.toStringAsFixed(2)} to '
       '${_readingArea.right.toStringAsFixed(2)}, '
@@ -833,6 +1195,8 @@ class AppController extends ChangeNotifier {
   void _onHidden() {
     _hidden = true;
     _visit++;
+    // Closing the camera turns the light off.
+    _lightOn = false;
     _clearReading();
     _endCopied();
     unawaited(_speech.stop().catchError((Object _) {}));
@@ -858,6 +1222,7 @@ class AppController extends ChangeNotifier {
         unawaited(_openCamera());
       case AppStage.live:
       case AppStage.textFound:
+      case AppStage.captured:
       case AppStage.frozen:
       case AppStage.copied:
       case AppStage.choosing:
@@ -886,4 +1251,4 @@ class AppController extends ChangeNotifier {
 }
 
 /// What the user is doing, as far as copying is concerned.
-enum _Mode { live, afterCopy, choosing, other }
+enum _Mode { live, captured, afterCopy, choosing, other }

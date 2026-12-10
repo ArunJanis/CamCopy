@@ -54,3 +54,13 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    // Text models for writing other than the Latin alphabet, built into the
+    // app so they work without internet: Chinese; Hindi, Marathi and Nepali;
+    // Japanese; Korean.
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
+    implementation("com.google.mlkit:text-recognition-devanagari:16.0.1")
+    implementation("com.google.mlkit:text-recognition-japanese:16.0.1")
+    implementation("com.google.mlkit:text-recognition-korean:16.0.1")
+}

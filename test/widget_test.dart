@@ -6,6 +6,7 @@ import 'package:camcopy/logic/app_controller.dart';
 import 'package:camcopy/services/camera_service.dart';
 import 'package:camcopy/services/clipboard_service.dart';
 import 'package:camcopy/services/permission_service.dart';
+import 'package:camcopy/services/settings_service.dart';
 import 'package:camcopy/services/speech_service.dart';
 import 'package:camcopy/services/text_reader_service.dart';
 import 'package:camcopy/services/vibration_service.dart';
@@ -24,6 +25,7 @@ class FakeCamera implements CameraService {
   bool _running = false;
   int starts = 0;
   bool paused = false;
+  bool torch = false;
   void Function(CameraFrame frame)? _onFrame;
 
   @override
@@ -71,6 +73,12 @@ class FakeCamera implements CameraService {
   Future<void> focusAt(Offset point) async {}
 
   @override
+  Future<bool> setTorch(bool on) async {
+    torch = on;
+    return true;
+  }
+
+  @override
   Widget buildPreview() => const ColoredBox(color: Color(0xFF000000));
 
   /// Hands one camera picture to the app, as the real camera does 30 times
@@ -99,18 +107,31 @@ class FakePermissions implements PermissionService {
   }
 }
 
-/// Stands in for the text reader. Returns whatever [next] holds.
+/// Stands in for the text reader. Returns whatever [next] holds, unless
+/// [byScript] says what the reader for that kind of writing finds.
 class FakeReader implements TextReaderService {
   List<FoundText> next = const [];
-  int reads = 0;
+
+  /// What each kind of reader finds, when it differs from [next].
+  final Map<TextScript, List<FoundText>> byScript = {};
+
+  /// The kind of writing each read was made with, in order.
+  final List<TextScript> scriptsRead = [];
+
+  /// The kinds of writing loaded before the first read.
+  final List<TextScript> warmedUp = [];
+
+  int get reads => scriptsRead.length;
 
   @override
-  Future<void> warmUp() async {}
+  Future<void> warmUp(TextScript script) async {
+    warmedUp.add(script);
+  }
 
   @override
-  Future<List<FoundText>> read(CameraFrame frame) async {
-    reads++;
-    return next;
+  Future<List<FoundText>> read(CameraFrame frame, TextScript script) async {
+    scriptsRead.add(script);
+    return byScript[script] ?? next;
   }
 
   @override
@@ -127,16 +148,76 @@ class FakeClipboard implements ClipboardService {
 
 /// Stands in for the phone's voice and remembers what was said.
 class FakeSpeech implements SpeechService {
+  FakeSpeech({this.missing = const {}});
+
+  /// Languages this phone has no voice for, such as "de".
+  final Set<String> missing;
+
   final List<String> said = [];
+
+  /// The voice each thing in [said] was said with, such as "de-DE".
+  final List<String> voices = [];
+  bool slow = false;
+  int stops = 0;
+
+  /// When true, each thing said lasts until it is stopped or cut off, like
+  /// a long text being read.
+  bool holdSpeech = false;
+  Completer<void>? _speaking;
 
   @override
   Future<void> warmUp() async {}
 
   @override
-  Future<void> say(String text) async => said.add(text);
+  Future<void> setSlow(bool slow) async {
+    this.slow = slow;
+  }
 
   @override
-  Future<void> stop() async {}
+  Future<bool> say(String text, {required String language}) async {
+    _end();
+    if (missing.contains(language.split('-').first)) return false;
+    said.add(text);
+    voices.add(language);
+    if (!holdSpeech) return true;
+    final speaking = Completer<void>();
+    _speaking = speaking;
+    await speaking.future;
+    return true;
+  }
+
+  @override
+  Future<void> stop() async {
+    stops++;
+    _end();
+  }
+
+  void _end() {
+    final speaking = _speaking;
+    _speaking = null;
+    if (speaking != null && !speaking.isCompleted) speaking.complete();
+  }
+}
+
+/// Keeps settings in memory instead of on the phone.
+class FakeSettings implements SettingsService {
+  final Map<String, Object> values = {};
+
+  @override
+  Future<String?> readString(String key) async => values[key] as String?;
+
+  @override
+  Future<bool?> readBool(String key) async => values[key] as bool?;
+
+  @override
+  Future<void> writeString(String key, String value) async {
+    values[key] = value;
+  }
+
+  @override
+  Future<void> writeBool(String key, bool value) async {
+    values[key] = value;
+  }
 }
 
 /// Stands in for the vibration motor and counts the buzzes.
@@ -154,6 +235,7 @@ class FakeVibration implements VibrationService {
 FoundText found(
   String text, {
   Rect box = const Rect.fromLTRB(0.2, 0.44, 0.8, 0.48),
+  List<String> languages = const [],
 }) {
   final lines = text.split('\n');
   final lineHeight = box.height / lines.length;
@@ -175,7 +257,7 @@ FoundText found(
       );
     }
   }
-  return FoundText(text, box, words: words);
+  return FoundText(text, box, words: words, languages: languages);
 }
 
 final phoneNumber = found('Call 98765 43210');
@@ -203,6 +285,9 @@ AppController makeController({
   FakeClipboard? clipboard,
   FakeSpeech? speech,
   FakeVibration? vibration,
+  FakeSettings? settings,
+  Locale phoneLocale = const Locale('en', 'IN'),
+  bool findScripts = false,
 }) {
   return AppController(
     camera: camera ?? FakeCamera(),
@@ -211,6 +296,9 @@ AppController makeController({
     clipboard: clipboard ?? FakeClipboard(),
     speech: speech ?? FakeSpeech(),
     vibration: vibration ?? FakeVibration(),
+    settings: settings ?? FakeSettings(),
+    phoneLocale: () => phoneLocale,
+    findScripts: findScripts,
   );
 }
 
@@ -295,6 +383,75 @@ void main() {
     await tester.pump(const Duration(milliseconds: 1600));
     expect(controller.stage, AppStage.error);
 
+    controller.dispose();
+  });
+
+  testWidgets('starts reading the writing of the phone’s own language', (
+    tester,
+  ) async {
+    final camera = FakeCamera();
+    final reader = FakeReader();
+    final controller = makeController(
+      camera: camera,
+      reader: reader,
+      phoneLocale: const Locale('hi', 'IN'),
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    unawaited(controller.start());
+    controller.openingShown();
+    await tester.pump(const Duration(milliseconds: 1600));
+    expect(reader.warmedUp, [TextScript.devanagari]);
+
+    camera.sendFrame();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(reader.scriptsRead, [TextScript.devanagari]);
+    controller.dispose();
+  });
+
+  testWidgets('a saved reading speed is used from the start', (tester) async {
+    final speech = FakeSpeech();
+    final settings = FakeSettings()..values['slowSpeech'] = true;
+    final controller = makeController(speech: speech, settings: settings);
+    unawaited(controller.start());
+    controller.openingShown();
+    await tester.pump(const Duration(milliseconds: 1600));
+
+    expect(controller.slowSpeech, isTrue);
+    expect(speech.slow, isTrue);
+    controller.dispose();
+  });
+
+  testWidgets('finds Hindi writing by itself and shows it', (tester) async {
+    const hindi = 'दिन में दो बार एक गोली';
+    final camera = FakeCamera();
+    final reader = FakeReader()
+      ..byScript[TextScript.latin] = const []
+      ..byScript[TextScript.devanagari] = [found(hindi)];
+    final controller = makeController(
+      camera: camera,
+      reader: reader,
+      findScripts: true,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    unawaited(controller.start());
+    controller.openingShown();
+    await tester.pump(const Duration(milliseconds: 1600));
+
+    for (var read = 0; read < 4; read++) {
+      camera.sendFrame();
+      await tester.pump(const Duration(milliseconds: 500));
+    }
+
+    // Two reads find nothing, so the Hindi reader gets a try, finds its
+    // writing, and reads from then on.
+    expect(reader.scriptsRead, [
+      TextScript.latin,
+      TextScript.latin,
+      TextScript.devanagari,
+      TextScript.devanagari,
+    ]);
+    expect(controller.text, hindi);
+    expect(controller.stage, AppStage.textFound);
     controller.dispose();
   });
 
@@ -542,6 +699,7 @@ void main() {
     late FakeClipboard clipboard;
     late FakeSpeech speech;
     late FakeVibration vibration;
+    late FakeSettings settings;
     late AppController controller;
 
     /// Opens the app on the camera screen and shows [blocks] in the panel.
@@ -549,18 +707,24 @@ void main() {
       WidgetTester tester, {
       List<FoundText>? blocks,
       bool showText = true,
+      Map<String, Object> saved = const {},
+      Set<String> missingVoices = const {},
+      Locale phoneLocale = const Locale('en', 'IN'),
     }) async {
       camera = FakeCamera();
       reader = FakeReader();
       clipboard = FakeClipboard();
-      speech = FakeSpeech();
+      speech = FakeSpeech(missing: missingVoices);
       vibration = FakeVibration();
+      settings = FakeSettings()..values.addAll(saved);
       controller = makeController(
         camera: camera,
         reader: reader,
         clipboard: clipboard,
         speech: speech,
         vibration: vibration,
+        settings: settings,
+        phoneLocale: phoneLocale,
       );
       await tester.pumpWidget(
         ChangeNotifierProvider<AppController>.value(
@@ -935,6 +1099,242 @@ void main() {
       await tester.pump();
       expect(clipboard.copied.last, 'i7');
       expect(controller.parts, ['i7']);
+      await close(tester);
+    });
+
+    testWidgets('CAPTURE holds the picture, and writing tapped on it is '
+        'copied', (tester) async {
+      await openWithText(tester);
+      const chip = FoundText('i7', Rect.fromLTRB(0.6, 0.52, 0.7, 0.56));
+      reader.next = [phoneNumber, chip];
+      final readsBefore = reader.reads;
+
+      await tester.tap(find.text('CAPTURE'));
+      await tester.pump();
+      expect(controller.stage, AppStage.captured);
+      expect(camera.paused, isTrue);
+      // The held picture is read once more, so the outlines match it.
+      expect(reader.reads, readsBefore + 1);
+      expect(controller.others, ['Call 98765 43210', 'i7']);
+      expect(clipboard.copied, isEmpty);
+      expect(
+        find.text('Tap the writing you want on the picture, or here.'),
+        findsOneWidget,
+      );
+
+      await tester.tapAt(onPicture(tester, chip.box.center));
+      await tester.pump(const Duration(milliseconds: 900));
+      expect(clipboard.copied, ['i7']);
+      expect(controller.stage, AppStage.copied);
+      expect(controller.parts, ['i7']);
+      expect(controller.others, ['Call 98765 43210']);
+      await close(tester);
+    });
+
+    testWidgets('a shaky double tap on CAPTURE does not undo it', (
+      tester,
+    ) async {
+      await openWithText(tester);
+
+      await tester.tap(find.text('CAPTURE'));
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.tap(find.text('SCAN AGAIN'));
+      await tester.pump();
+
+      expect(controller.stage, AppStage.captured);
+      await close(tester);
+    });
+
+    testWidgets('CAPTURE says so when the picture has no writing', (
+      tester,
+    ) async {
+      await openWithText(tester, showText: false);
+      camera.sendFrame();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      await tester.tap(find.text('CAPTURE'));
+      await tester.pump();
+      expect(controller.stage, AppStage.captured);
+      expect(find.textContaining('No writing found'), findsOneWidget);
+
+      // Wait out the guard against a shaky double tap.
+      await tester.pump(const Duration(milliseconds: 900));
+      await tester.tap(find.text('SCAN AGAIN'));
+      await tester.pump();
+      expect(controller.stage, AppStage.live);
+      expect(camera.paused, isFalse);
+      await close(tester);
+    });
+
+    testWidgets('lots of writing in view points to CAPTURE', (tester) async {
+      await openWithText(
+        tester,
+        blocks: [
+          found('Hindi', box: const Rect.fromLTRB(0.2, 0.30, 0.5, 0.34)),
+          found('Kannada', box: const Rect.fromLTRB(0.2, 0.38, 0.5, 0.42)),
+          found('Tamil', box: const Rect.fromLTRB(0.2, 0.46, 0.5, 0.50)),
+          found('Telugu', box: const Rect.fromLTRB(0.2, 0.54, 0.5, 0.58)),
+        ],
+      );
+      expect(controller.parts, hasLength(4));
+      expect(find.textContaining('Press CAPTURE'), findsOneWidget);
+      await close(tester);
+    });
+
+    testWidgets('says “Copied” in the phone’s language', (tester) async {
+      await openWithText(tester, phoneLocale: const Locale('hi', 'IN'));
+      await tester.tap(find.text('COPY ALL'));
+      await tester.pump();
+
+      expect(speech.said, ['कॉपी हो गया']);
+      expect(speech.voices, ['hi-IN']);
+      await close(tester);
+    });
+
+    testWidgets('says “Copied” in English when the phone has no voice for '
+        'its own language', (tester) async {
+      await openWithText(
+        tester,
+        phoneLocale: const Locale('hi', 'IN'),
+        missingVoices: {'hi'},
+      );
+      await tester.tap(find.text('COPY ALL'));
+      await tester.pump();
+
+      expect(speech.said, ['Copied']);
+      await close(tester);
+    });
+
+    testWidgets('stays quiet and still when Settings say so', (tester) async {
+      await openWithText(tester, saved: {'sayCopied': false, 'vibrate': false});
+      await tester.tap(find.text('COPY ALL'));
+      await tester.pump();
+
+      expect(clipboard.copied, ['Call 98765 43210']);
+      expect(speech.said, isEmpty);
+      expect(vibration.buzzes, 0);
+      await close(tester);
+    });
+
+    testWidgets('READ ALOUD reads the copied text and can be stopped', (
+      tester,
+    ) async {
+      await openWithText(tester);
+      await tester.tap(find.text('COPY ALL'));
+      await tester.pump(const Duration(milliseconds: 900));
+      speech.holdSpeech = true;
+
+      await tester.ensureVisible(find.text('READ ALOUD'));
+      await tester.pump();
+      await tester.tap(find.text('READ ALOUD'));
+      await tester.pump();
+      expect(speech.said.last, 'Call 98765 43210');
+      expect(speech.voices.last, 'en-IN');
+      expect(controller.readingAloud, isTrue);
+
+      await tester.tap(find.text('STOP READING'));
+      await tester.pump();
+      expect(controller.readingAloud, isFalse);
+      expect(find.text('READ ALOUD'), findsOneWidget);
+      expect(speech.stops, greaterThan(0));
+      await close(tester);
+    });
+
+    testWidgets('READ ALOUD speaks in the language of the copied text', (
+      tester,
+    ) async {
+      await openWithText(
+        tester,
+        blocks: [
+          found('Zweimal täglich eine Tablette', languages: ['de']),
+        ],
+      );
+      await tester.tap(find.text('COPY ALL'));
+      await tester.pump(const Duration(milliseconds: 900));
+
+      await tester.ensureVisible(find.text('READ ALOUD'));
+      await tester.pump();
+      await tester.tap(find.text('READ ALOUD'));
+      await tester.pump();
+      expect(speech.said.last, 'Zweimal täglich eine Tablette');
+      expect(speech.voices.last, 'de-DE');
+      await close(tester);
+    });
+
+    testWidgets('READ ALOUD explains how to add a missing voice', (
+      tester,
+    ) async {
+      await openWithText(
+        tester,
+        blocks: [
+          found('Zweimal täglich eine Tablette', languages: ['de']),
+        ],
+        missingVoices: {'de'},
+      );
+      await tester.tap(find.text('COPY ALL'));
+      await tester.pump(const Duration(milliseconds: 900));
+      // "Copied" is still said, in the phone's own language.
+      expect(speech.said, ['Copied']);
+
+      await tester.ensureVisible(find.text('READ ALOUD'));
+      await tester.pump();
+      await tester.tap(find.text('READ ALOUD'));
+      await tester.pump();
+      expect(find.textContaining('no German voice'), findsOneWidget);
+      expect(controller.readingAloud, isFalse);
+      expect(speech.said, ['Copied']);
+      await close(tester);
+    });
+
+    testWidgets('LIGHT turns the phone’s light on and off', (tester) async {
+      await openWithText(tester);
+
+      await tester.tap(find.text('LIGHT'));
+      await tester.pump();
+      expect(camera.torch, isTrue);
+      expect(controller.lightOn, isTrue);
+
+      await tester.tap(find.text('LIGHT'));
+      await tester.pump();
+      expect(camera.torch, isFalse);
+
+      // Not offered while the picture is held.
+      await tester.tap(find.text('COPY ALL'));
+      await tester.pump();
+      expect(find.text('LIGHT'), findsNothing);
+      await close(tester);
+    });
+
+    testWidgets('choices in Settings take effect at once and are kept', (
+      tester,
+    ) async {
+      await openWithText(tester);
+      await tester.tap(find.text('SETTINGS'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.text('Reading speed'), findsOneWidget);
+      // The language is found by itself, so there is none to choose.
+      expect(find.text('Reading language'), findsNothing);
+
+      await tester.ensureVisible(find.text('Slow'));
+      await tester.pump();
+      await tester.tap(find.text('Slow'));
+      await tester.pump();
+      expect(speech.slow, isTrue);
+      expect(settings.values['slowSpeech'], isTrue);
+
+      await tester.ensureVisible(find.text('Vibrate'));
+      await tester.pump();
+      await tester.tap(find.text('Vibrate'));
+      await tester.pump();
+      expect(controller.vibrate, isFalse);
+      expect(settings.values['vibrate'], isFalse);
+
+      await tester.tap(find.text('DONE'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.text('Reading speed'), findsNothing);
+      expect(find.text('COPY ALL'), findsOneWidget);
       await close(tester);
     });
   });
