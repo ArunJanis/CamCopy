@@ -70,6 +70,15 @@ void main() {
     expect(shown.single.box, moved);
   });
 
+  test('gives the words from the latest read', () {
+    const word = FoundWord('Hello', top);
+    tracker.update([at(top, 'Hello')]);
+    final shown = tracker.update([
+      const FoundText('Hello', top, words: [word]),
+    ]);
+    expect(shown.single.words, [word]);
+  });
+
   test('shows a block when two reads differ by one misread letter', () {
     read([at(top, 'Call 98765 43210')]);
     expect(read([at(top, 'Cali 98765 43210')]), ['Cali 98765 43210']);

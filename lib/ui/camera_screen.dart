@@ -4,13 +4,16 @@ import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../logic/app_controller.dart';
+import '../logic/quick_picks.dart';
+import '../logic/text_part.dart';
 import 'brand.dart';
 import 'widgets/big_button.dart';
 
 /// Main screen: the camera picture with a gold frame, a light panel listing
 /// the parts of text found inside the frame, and one big button under it:
 /// COPY ALL while scanning, SCAN AGAIN once text has been copied. Tapping
-/// one part in the panel copies just that part.
+/// one part in the panel copies just that part. Once text is copied, CHOOSE
+/// WORDS opens a word picker with BACK and COPY buttons.
 class CameraScreen extends StatelessWidget {
   const CameraScreen({super.key});
 
@@ -32,8 +35,11 @@ class CameraScreen extends StatelessWidget {
         'The camera could not start.\n\nClose CamCopy and open it again.',
       );
     } else if (previewSize != null) {
-      final held = stage == AppStage.copied || stage == AppStage.frozen;
+      final choosing = stage == AppStage.choosing;
+      final held =
+          stage == AppStage.copied || stage == AppStage.frozen || choosing;
       final canCopy = stage == AppStage.textFound;
+      final picked = controller.pickedRange;
       body = Column(
         children: [
           Expanded(
@@ -53,14 +59,47 @@ class CameraScreen extends StatelessWidget {
             ),
           ),
           _BottomArea(
-            panel: _TextPanel(
-              parts: controller.parts,
-              copied: held,
-              writingCutOff: controller.writingCutOff,
-              onTapPart: canCopy ? controller.copyPart : null,
-              onTouch: controller.touchingPanel,
-            ),
-            button: held
+            panel: choosing
+                ? _WordPicker(
+                    words: controller.choiceWords,
+                    picked: picked,
+                    waitingForLastWord: controller.waitingForLastWord,
+                    quickPicks: controller.quickPicks,
+                    onTapWord: controller.tapWord,
+                    onQuickPick: controller.copyQuickPick,
+                  )
+                : _TextPanel(
+                    parts: controller.parts,
+                    copied: held,
+                    writingCutOff: controller.writingCutOff,
+                    onTapPart: canCopy ? controller.copyPart : null,
+                    onChooseWords: controller.canChooseWords
+                        ? controller.chooseWords
+                        : null,
+                    onTouch: controller.touchingPanel,
+                  ),
+            button: choosing
+                ? Row(
+                    children: [
+                      Expanded(
+                        child: BigButton(
+                          label: 'BACK',
+                          kind: BigButtonKind.plain,
+                          onPressed: controller.stopChoosing,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: BigButton(
+                          label: 'COPY',
+                          onPressed: picked == null
+                              ? null
+                              : controller.copyPickedWords,
+                        ),
+                      ),
+                    ],
+                  )
+                : held
                 ? BigButton(
                     label: 'SCAN AGAIN',
                     icon: Icons.photo_camera_rounded,
@@ -393,6 +432,7 @@ class _TextPanel extends StatelessWidget {
     required this.copied,
     required this.writingCutOff,
     required this.onTapPart,
+    required this.onChooseWords,
     required this.onTouch,
   });
 
@@ -408,6 +448,9 @@ class _TextPanel extends StatelessWidget {
   /// cannot be copied.
   final ValueChanged<int>? onTapPart;
 
+  /// Opens the word picker, or null when it is not offered.
+  final VoidCallback? onChooseWords;
+
   /// Called when a finger goes onto the list and when the last one leaves.
   final ValueChanged<bool> onTouch;
 
@@ -416,6 +459,7 @@ class _TextPanel extends StatelessWidget {
     final screenHeight = MediaQuery.sizeOf(context).height;
     final height = math.min(math.max(screenHeight * 0.26, 150.0), 320.0);
     final onTapPart = this.onTapPart;
+    final onChooseWords = this.onChooseWords;
 
     final Widget content;
     if (parts.isEmpty) {
@@ -434,18 +478,7 @@ class _TextPanel extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               if (!copied && parts.length > 1)
-                const Padding(
-                  padding: EdgeInsets.fromLTRB(6, 2, 6, 12),
-                  child: Text(
-                    'To copy just one part, tap it.',
-                    style: TextStyle(
-                      color: Brand.navy,
-                      fontSize: 22,
-                      fontWeight: FontWeight.w700,
-                      height: 1.25,
-                    ),
-                  ),
-                ),
+                const _PanelHeading('To copy just one part, tap it.'),
               for (final (index, part) in parts.indexed) ...[
                 if (index > 0) const SizedBox(height: 10),
                 _PartRow(
@@ -454,12 +487,29 @@ class _TextPanel extends StatelessWidget {
                   onTap: onTapPart == null ? null : () => onTapPart(index),
                 ),
               ],
+              if (onChooseWords != null) ...[
+                const SizedBox(height: 12),
+                _ChooseWordsButton(onPressed: onChooseWords),
+              ],
             ],
           ),
         ),
       );
     }
 
+    return _PanelBox(height: height, child: content);
+  }
+}
+
+/// The light, rounded box that holds the text panel and the word picker.
+class _PanelBox extends StatelessWidget {
+  const _PanelBox({required this.height, required this.child});
+
+  final double height;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
     return SizedBox(
       height: height,
       width: double.infinity,
@@ -470,7 +520,299 @@ class _TextPanel extends StatelessWidget {
         ),
         child: ClipRRect(
           borderRadius: BorderRadius.circular(20),
-          child: content,
+          child: child,
+        ),
+      ),
+    );
+  }
+}
+
+/// A short line in navy telling the user what they can do in the panel.
+class _PanelHeading extends StatelessWidget {
+  const _PanelHeading(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(6, 2, 6, 12),
+      child: Text(
+        text,
+        style: const TextStyle(
+          color: Brand.navy,
+          fontSize: 22,
+          fontWeight: FontWeight.w700,
+          height: 1.25,
+        ),
+      ),
+    );
+  }
+}
+
+/// Navy button under the copied text that opens the word picker.
+class _ChooseWordsButton extends StatelessWidget {
+  const _ChooseWordsButton({required this.onPressed});
+
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      label: 'Choose words',
+      excludeSemantics: true,
+      child: Material(
+        color: Brand.navy,
+        borderRadius: BorderRadius.circular(14),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onPressed,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: _PartRow.minHeight),
+            child: const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(Icons.touch_app_rounded, size: 30, color: Brand.gold),
+                  SizedBox(width: 12),
+                  Flexible(
+                    child: Text(
+                      'CHOOSE WORDS',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: Brand.white,
+                        fontSize: 22,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 1,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The word picker: things ready to copy, such as phone numbers, then every
+/// word of the copied text as a big button, line by line. The user taps the
+/// first word they want and then the last; the words in between turn gold.
+/// Taller than the text panel, so the words have room.
+class _WordPicker extends StatelessWidget {
+  const _WordPicker({
+    required this.words,
+    required this.picked,
+    required this.waitingForLastWord,
+    required this.quickPicks,
+    required this.onTapWord,
+    required this.onQuickPick,
+  });
+
+  final List<PartWord> words;
+  final ({int first, int last})? picked;
+  final bool waitingForLastWord;
+  final List<QuickPick> quickPicks;
+  final ValueChanged<int> onTapWord;
+  final ValueChanged<int> onQuickPick;
+
+  @override
+  Widget build(BuildContext context) {
+    final screenHeight = MediaQuery.sizeOf(context).height;
+    final height = math.min(math.max(screenHeight * 0.45, 260.0), 520.0);
+    final picked = this.picked;
+
+    final String instruction;
+    if (picked == null) {
+      instruction = 'Tap the first word you want';
+    } else if (waitingForLastWord) {
+      instruction = 'Now tap the last word, or press COPY';
+    } else {
+      instruction = 'Press COPY, or tap a word to start again';
+    }
+
+    // The words, line by line, as positions in [words].
+    final lines = <List<int>>[];
+    for (var index = 0; index < words.length; index++) {
+      if (index == 0 || words[index].startsLine) lines.add([]);
+      lines.last.add(index);
+    }
+
+    return _PanelBox(
+      height: height,
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (quickPicks.isNotEmpty) ...[
+              const _PanelHeading('Ready to copy'),
+              for (final (index, pick) in quickPicks.indexed) ...[
+                _QuickPickRow(
+                  label: pick.label,
+                  text: pick.text,
+                  onTap: () => onQuickPick(index),
+                ),
+                const SizedBox(height: 10),
+              ],
+              const SizedBox(height: 8),
+            ],
+            Semantics(liveRegion: true, child: _PanelHeading(instruction)),
+            for (final line in lines)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final index in line)
+                      _WordButton(
+                        text: words[index].text,
+                        picked:
+                            picked != null &&
+                            index >= picked.first &&
+                            index <= picked.last,
+                        onTap: () => onTapWord(index),
+                      ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Something found in the text that can be copied on its own, such as a
+/// phone number: what it is, in navy, above the text itself.
+class _QuickPickRow extends StatelessWidget {
+  const _QuickPickRow({
+    required this.label,
+    required this.text,
+    required this.onTap,
+  });
+
+  final String label;
+  final String text;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Brand.white,
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: const BorderSide(color: Brand.edge, width: 2),
+      ),
+      child: InkWell(
+        onTap: onTap,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: _PartRow.minHeight),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 12, 10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        label,
+                        style: const TextStyle(
+                          color: Brand.navy,
+                          fontSize: 20,
+                          fontWeight: FontWeight.w700,
+                          height: 1.25,
+                        ),
+                      ),
+                      Text(
+                        text,
+                        style: const TextStyle(
+                          color: Brand.ink,
+                          fontSize: 24,
+                          fontWeight: FontWeight.w500,
+                          height: 1.35,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 12),
+                const ExcludeSemantics(
+                  child: Icon(
+                    Icons.content_copy_rounded,
+                    size: 30,
+                    color: Brand.navy,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// One word in the word picker. Gold once chosen.
+class _WordButton extends StatelessWidget {
+  const _WordButton({
+    required this.text,
+    required this.picked,
+    required this.onTap,
+  });
+
+  final String text;
+  final bool picked;
+  final VoidCallback onTap;
+
+  /// As tall and at least as wide as any other button in the app's panel.
+  static const double minSize = 64;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      selected: picked,
+      child: Material(
+        color: picked ? Brand.gold : Brand.white,
+        clipBehavior: Clip.antiAlias,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(
+            color: picked ? Brand.navy : Brand.edge,
+            width: 2,
+          ),
+        ),
+        child: InkWell(
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(
+              minHeight: minSize,
+              minWidth: minSize,
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              child: Center(
+                widthFactor: 1,
+                heightFactor: 1,
+                child: Text(
+                  text,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: picked ? Brand.navy : Brand.ink,
+                    fontSize: 24,
+                    fontWeight: picked ? FontWeight.w700 : FontWeight.w500,
+                  ),
+                ),
+              ),
+            ),
+          ),
         ),
       ),
     );

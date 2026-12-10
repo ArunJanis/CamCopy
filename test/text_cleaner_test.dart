@@ -82,6 +82,32 @@ void main() {
       );
     });
 
+    test('keeps track of where each word came from', () {
+      final cleaned = TextCleaner.cleanWords(
+        'Keep this medi-\ncine away\n|\nRs 450',
+      );
+      expect(cleaned.rawWords, 8);
+      expect(
+        [for (final word in cleaned.words) word.text],
+        ['Keep', 'this', 'medicine', 'away', 'Rs', '450'],
+      );
+      expect(
+        [for (final word in cleaned.words) word.from],
+        [
+          [0],
+          [1],
+          [2, 3],
+          [4],
+          [6],
+          [7],
+        ],
+      );
+      expect(
+        [for (final word in cleaned.words) word.startsLine],
+        [true, false, false, false, true, false],
+      );
+    });
+
     test('gives empty text for a block with nothing readable', () {
       expect(TextCleaner.cleanBlock(' | \n • \n'), '');
     });

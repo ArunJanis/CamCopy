@@ -148,9 +148,34 @@ class FakeVibration implements VibrationService {
   }
 }
 
-/// A block of text in the middle of the picture, well inside the frame.
-FoundText found(String text) =>
-    FoundText(text, const Rect.fromLTRB(0.2, 0.44, 0.8, 0.48));
+/// A block of text in the middle of the picture, well inside the frame,
+/// with the words of each line side by side across the block.
+FoundText found(
+  String text, {
+  Rect box = const Rect.fromLTRB(0.2, 0.44, 0.8, 0.48),
+}) {
+  final lines = text.split('\n');
+  final lineHeight = box.height / lines.length;
+  final words = <FoundWord>[];
+  for (final (row, line) in lines.indexed) {
+    final lineWords = line.split(' ');
+    final wordWidth = box.width / lineWords.length;
+    for (final (column, word) in lineWords.indexed) {
+      words.add(
+        FoundWord(
+          word,
+          Rect.fromLTWH(
+            box.left + column * wordWidth,
+            box.top + row * lineHeight,
+            wordWidth,
+            lineHeight,
+          ),
+        ),
+      );
+    }
+  }
+  return FoundText(text, box, words: words);
+}
 
 final phoneNumber = found('Call 98765 43210');
 
@@ -546,6 +571,18 @@ void main() {
       controller.dispose();
     }
 
+    /// Copies everything in the panel, then opens the word picker.
+    Future<void> openPicker(WidgetTester tester) async {
+      await tester.tap(find.text('COPY ALL'));
+      // Wait out the guard against a shaky double tap.
+      await tester.pump(const Duration(milliseconds: 900));
+      await tester.ensureVisible(find.text('CHOOSE WORDS'));
+      await tester.pump();
+      await tester.tap(find.text('CHOOSE WORDS'));
+      await tester.pump();
+      expect(controller.stage, AppStage.choosing);
+    }
+
     testWidgets('COPY ALL cannot be pressed while no text is found', (
       tester,
     ) async {
@@ -707,6 +744,115 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('Point the camera at some writing'), findsNothing);
+      await close(tester);
+    });
+
+    testWidgets('CHOOSE WORDS copies from the first word tapped to the last', (
+      tester,
+    ) async {
+      await openWithText(tester);
+      await openPicker(tester);
+      expect(find.text('Tap the first word you want'), findsOneWidget);
+      expect(find.text('SCAN AGAIN'), findsNothing);
+
+      await tester.tap(find.text('98765'));
+      await tester.pump();
+      expect(find.text('Now tap the last word, or press COPY'), findsOneWidget);
+      await tester.tap(find.text('43210'));
+      await tester.pump();
+      expect(
+        find.text('Press COPY, or tap a word to start again'),
+        findsOneWidget,
+      );
+      final words = phoneNumber.words;
+      final chosen = words[1].box.expandToInclude(words[2].box);
+      expect(controller.copiedBoxes, [chosen]);
+
+      await tester.tap(find.text('COPY'));
+      await tester.pump();
+      expect(clipboard.copied, ['Call 98765 43210', '98765 43210']);
+      expect(controller.stage, AppStage.copied);
+      expect(controller.parts, ['98765 43210']);
+      expect(controller.copiedBoxes, [chosen]);
+      expect(vibration.buzzes, 2);
+      expect(speech.said, ['Copied', 'Copied']);
+      expect(find.text('SCAN AGAIN'), findsOneWidget);
+      await close(tester);
+    });
+
+    testWidgets('a third tap starts a new choice', (tester) async {
+      await openWithText(tester);
+      await openPicker(tester);
+
+      await tester.tap(find.text('Call'));
+      await tester.pump();
+      await tester.tap(find.text('43210'));
+      await tester.pump();
+      expect(controller.pickedRange, (first: 0, last: 2));
+      await tester.tap(find.text('98765'));
+      await tester.pump();
+      expect(controller.pickedRange, (first: 1, last: 1));
+
+      await tester.tap(find.text('COPY'));
+      await tester.pump();
+      expect(clipboard.copied.last, '98765');
+      await close(tester);
+    });
+
+    testWidgets('a phone number is ready to copy on its own', (tester) async {
+      await openWithText(tester);
+      await openPicker(tester);
+      expect(find.text('Phone number'), findsOneWidget);
+
+      await tester.tap(find.text('98765 43210'));
+      await tester.pump();
+      expect(clipboard.copied.last, '98765 43210');
+      expect(controller.stage, AppStage.copied);
+      expect(controller.parts, ['98765 43210']);
+      await close(tester);
+    });
+
+    testWidgets('BACK leaves the copy as it was', (tester) async {
+      await openWithText(tester);
+      await openPicker(tester);
+      await tester.tap(find.text('Call'));
+      await tester.pump();
+
+      await tester.tap(find.text('BACK'));
+      await tester.pump();
+      expect(controller.stage, AppStage.frozen);
+      expect(controller.parts, ['Call 98765 43210']);
+      expect(controller.copiedBoxes, [phoneNumber.box]);
+      expect(clipboard.copied, ['Call 98765 43210']);
+      expect(find.text('SCAN AGAIN'), findsOneWidget);
+      await close(tester);
+    });
+
+    testWidgets('outlines the whole part when word places are not known', (
+      tester,
+    ) async {
+      const hospital = FoundText(
+        'City Hospital',
+        Rect.fromLTRB(0.2, 0.50, 0.8, 0.54),
+      );
+      await openWithText(tester, blocks: [hospital]);
+      await openPicker(tester);
+
+      await tester.tap(find.text('City'));
+      await tester.pump();
+      expect(controller.copiedBoxes, [hospital.box]);
+      await close(tester);
+    });
+
+    testWidgets('CHOOSE WORDS is not offered for a single word', (
+      tester,
+    ) async {
+      await openWithText(tester, blocks: [found('Hello')]);
+      await tester.tap(find.text('COPY ALL'));
+      await tester.pump(const Duration(milliseconds: 900));
+
+      expect(controller.stage, AppStage.copied);
+      expect(find.text('CHOOSE WORDS'), findsNothing);
       await close(tester);
     });
   });

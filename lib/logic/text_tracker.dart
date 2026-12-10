@@ -19,7 +19,7 @@ class TextTracker {
 
   /// Takes the blocks found in the latest read and returns the blocks to
   /// show, in reading order: top to bottom, then left to right. Each one has
-  /// its settled text and where it was last seen.
+  /// its settled text, and where it and its words were last seen.
   List<FoundText> update(List<FoundText> found) {
     final kept = <_Block>[];
     final unmatched = List<_Block>.of(_blocks);
@@ -27,7 +27,7 @@ class TextTracker {
     for (final reading in found) {
       final block = _takeBestMatch(reading, unmatched);
       if (block == null) {
-        kept.add(_Block(reading.text, reading.box));
+        kept.add(_Block(reading));
       } else {
         block.see(reading);
         kept.add(block);
@@ -44,7 +44,10 @@ class TextTracker {
 
     final shown = _blocks.where((block) => block.confirmed).toList()
       ..sort(_readingOrder);
-    return [for (final block in shown) FoundText(block.text, block.box)];
+    return [
+      for (final block in shown)
+        FoundText(block.text, block.box, words: block.words),
+    ];
   }
 
   /// Forgets every block, for example when the camera stops.
@@ -89,10 +92,16 @@ class TextTracker {
 }
 
 class _Block {
-  _Block(this.text, this.box);
+  _Block(FoundText reading)
+    : text = reading.text,
+      box = reading.box,
+      words = reading.words;
 
   String text;
   Rect box;
+
+  /// The words from the latest read, with where each one was seen.
+  List<FoundWord> words;
   bool confirmed = false;
   int missed = 0;
 
@@ -101,28 +110,30 @@ class _Block {
 
   void see(FoundText reading) {
     box = reading.box;
+    words = reading.words;
     missed = 0;
-    final words = reading.text;
+    final latest = reading.text;
 
     if (!confirmed) {
       // Shown once two reads in a row agree, every digit included.
-      if (TextMatch.sameReading(words, text, atLeast: 0.6)) confirmed = true;
-      text = words;
+      if (TextMatch.sameReading(latest, text, atLeast: 0.6)) confirmed = true;
+      text = latest;
       return;
     }
 
     // Already shown: ignore tiny differences, and take real changes only
     // once they have been read twice.
-    if (TextMatch.sameReading(words, text, atLeast: 0.95)) {
+    if (TextMatch.sameReading(latest, text, atLeast: 0.95)) {
       _pending = null;
       return;
     }
     final pending = _pending;
-    if (pending != null && TextMatch.sameReading(words, pending, atLeast: 0.8)) {
-      text = words;
+    if (pending != null &&
+        TextMatch.sameReading(latest, pending, atLeast: 0.8)) {
+      text = latest;
       _pending = null;
     } else {
-      _pending = words;
+      _pending = latest;
     }
   }
 }

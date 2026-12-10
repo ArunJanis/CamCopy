@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
@@ -9,7 +10,8 @@ import '../services/permission_service.dart';
 import '../services/speech_service.dart';
 import '../services/text_reader_service.dart';
 import '../services/vibration_service.dart';
-import 'text_cleaner.dart';
+import 'quick_picks.dart';
+import 'text_part.dart';
 import 'text_tracker.dart';
 
 /// Every state the app can be in. The screens draw exactly one of these.
@@ -32,6 +34,10 @@ enum AppStage {
 
   /// Text has just been copied: as [frozen], with a big "Copied" message.
   copied,
+
+  /// The picture is held still and the user is choosing which words of the
+  /// copied text to copy instead.
+  choosing,
 
   /// The user has not allowed camera access.
   permissionDenied,
@@ -97,7 +103,10 @@ class AppController extends ChangeNotifier {
 
   /// The parts of text in the panel: one per block of writing, cleaned, in
   /// reading order, each with where it sits in the picture.
-  List<FoundText> _parts = const [];
+  List<TextPart> _parts = const [];
+
+  /// While the picture is held: where the copied text sits in the picture.
+  List<Rect> _copiedBoxes = const [];
 
   final Completer<void> _openingShown = Completer<void>();
   Future<void> _cameraQueue = Future<void>.value();
@@ -144,6 +153,20 @@ class AppController extends ChangeNotifier {
   bool _justCopied = false;
   Timer? _justCopiedTimer;
 
+  /// While choosing: every word of the copied text, in reading order.
+  List<PartWord> _choice = const [];
+
+  /// While choosing: for each word in [_choice], the part it belongs to.
+  List<TextPart> _choiceParts = const [];
+
+  /// While choosing: phone numbers, amounts and dates found in the words.
+  List<QuickPick> _quickPicks = const [];
+
+  /// While choosing: the first word tapped, and the last one, which is null
+  /// while the app waits for it.
+  int? _pickFrom;
+  int? _pickTo;
+
   // ---------------------------------------------------------------------------
   // What the screens read
 
@@ -155,11 +178,38 @@ class AppController extends ChangeNotifier {
   /// All the text shown in the panel, one part per line.
   String get text => parts.join('\n');
 
-  /// While the picture is held after a copy: where the copied parts sit in
-  /// the picture, from (0, 0) at the top left to (1, 1) at the bottom right.
-  /// Empty at all other times.
-  List<Rect> get copiedBoxes =>
-      _isHeld ? [for (final part in _parts) part.box] : const [];
+  /// Boxes to outline in gold on the held picture, from (0, 0) at the top
+  /// left to (1, 1) at the bottom right: the copied text, or while choosing,
+  /// the words chosen so far. Empty while the camera is live.
+  List<Rect> get copiedBoxes => switch (_stage) {
+    AppStage.copied || AppStage.frozen => _copiedBoxes,
+    AppStage.choosing => _pickedBoxes(),
+    _ => const [],
+  };
+
+  /// True when the copied text has more than one word, so the user can
+  /// choose words from it.
+  bool get canChooseWords =>
+      (_stage == AppStage.copied || _stage == AppStage.frozen) &&
+      _parts.fold(0, (count, part) => count + part.words.length) > 1;
+
+  /// While choosing: every word of the copied text, in reading order.
+  List<PartWord> get choiceWords => _choice;
+
+  /// While choosing: phone numbers, amounts and dates ready to copy.
+  List<QuickPick> get quickPicks => _quickPicks;
+
+  /// While choosing: the positions in [choiceWords] of the first and last
+  /// word chosen, or null when none is chosen yet.
+  ({int first, int last})? get pickedRange {
+    final from = _pickFrom;
+    if (from == null) return null;
+    final to = _pickTo ?? from;
+    return (first: math.min(from, to), last: math.max(from, to));
+  }
+
+  /// While choosing: true after the first word is tapped, until the last.
+  bool get waitingForLastWord => _pickFrom != null && _pickTo == null;
 
   /// True when writing is in view but cut off by the gold frame, and there
   /// is nothing else to show. The panel then asks the user to hold the phone
@@ -231,13 +281,98 @@ class AppController extends ChangeNotifier {
   }
 
   /// Reported by the COPY ALL button. Copies every part in the panel.
-  Future<void> copyAll() => _copyParts(_parts);
+  Future<void> copyAll() async {
+    if (_stage != AppStage.textFound || _parts.isEmpty) return;
+    await _copy(
+      text: text,
+      parts: _parts,
+      boxes: [for (final part in _parts) part.box],
+    );
+  }
 
   /// Reported when the user taps one part in the panel. Copies only the part
   /// at [index] in [parts].
   Future<void> copyPart(int index) async {
+    if (_stage != AppStage.textFound) return;
     if (index < 0 || index >= _parts.length) return;
-    await _copyParts([_parts[index]]);
+    final part = _parts[index];
+    await _copy(text: part.text, parts: [part], boxes: [part.box]);
+  }
+
+  /// Reported by the CHOOSE WORDS button on the held picture. Lists every
+  /// word of the copied text as a big button, with phone numbers, amounts
+  /// and dates ready to copy on their own.
+  void chooseWords() {
+    if (!canChooseWords || _justCopied) return;
+    _copiedTimer?.cancel();
+    _copiedTimer = null;
+    _choice = [
+      for (final part in _parts)
+        for (final (index, word) in part.words.indexed)
+          index == 0 ? word.onNewLine() : word,
+    ];
+    _choiceParts = [
+      for (final part in _parts)
+        for (final _ in part.words) part,
+    ];
+    _quickPicks = QuickPicks.find(_choice);
+    _pickFrom = null;
+    _pickTo = null;
+    _setStage(AppStage.choosing);
+  }
+
+  /// Reported when the user taps word [index] of [choiceWords]. The first
+  /// tap chooses that word, the next tap chooses every word from the first
+  /// one to this one, and the tap after that starts again.
+  void tapWord(int index) {
+    if (_stage != AppStage.choosing) return;
+    if (index < 0 || index >= _choice.length) return;
+    if (_pickFrom == null || _pickTo != null) {
+      _pickFrom = index;
+      _pickTo = null;
+    } else {
+      _pickTo = index;
+    }
+    notifyListeners();
+  }
+
+  /// Reported by the COPY button of the word picker. Copies the words chosen.
+  Future<void> copyPickedWords() async {
+    final range = pickedRange;
+    if (_stage != AppStage.choosing || range == null) return;
+    final words = _choice.sublist(range.first, range.last + 1);
+    final boxes = _boxesOf(range.first, range.last);
+    await _copy(
+      text: TextPart.joinWords(words),
+      parts: [TextPart.ofWords(words, _around(boxes))],
+      boxes: boxes,
+    );
+  }
+
+  /// Reported when the user taps quick pick [index] of [quickPicks].
+  Future<void> copyQuickPick(int index) async {
+    if (_stage != AppStage.choosing) return;
+    if (index < 0 || index >= _quickPicks.length) return;
+    final pick = _quickPicks[index];
+    final words = _choice.sublist(pick.first, pick.last + 1);
+    final boxes = _boxesOf(pick.first, pick.last);
+    final box = _around(boxes);
+    // A pick usually covers whole words, but can be part of one, such as
+    // the number in "Ph:9876543210".
+    final part = pick.text == TextPart.joinWords(words)
+        ? TextPart.ofWords(words, box)
+        : TextPart(pick.text, box, [
+            PartWord(pick.text, boxes: [for (final w in words) ...w.boxes]),
+          ]);
+    await _copy(text: pick.text, parts: [part], boxes: boxes);
+  }
+
+  /// Reported by the BACK button of the word picker. Goes back to the held
+  /// picture, with the copy as it was.
+  void stopChoosing() {
+    if (_stage != AppStage.choosing) return;
+    _clearChoice();
+    _setStage(AppStage.frozen);
   }
 
   /// Reported by the SCAN AGAIN button. Goes back to the live camera.
@@ -262,33 +397,50 @@ class AppController extends ChangeNotifier {
 
   bool get _isLive => _stage == AppStage.live || _stage == AppStage.textFound;
 
-  bool get _isHeld => _stage == AppStage.copied || _stage == AppStage.frozen;
+  bool get _isHeld =>
+      _stage == AppStage.copied ||
+      _stage == AppStage.frozen ||
+      _stage == AppStage.choosing;
 
-  /// Puts [parts] on the clipboard, one per line, holds the picture still,
-  /// and confirms with a message, a buzz and the spoken word "Copied".
-  Future<void> _copyParts(List<FoundText> parts) async {
-    if (_copying || _stage != AppStage.textFound || parts.isEmpty) return;
+  /// Puts [text] on the clipboard, holds the picture still, and confirms
+  /// with a message, a buzz and the spoken word "Copied". The panel then
+  /// shows [parts] and the picture outlines [boxes].
+  Future<void> _copy({
+    required String text,
+    required List<TextPart> parts,
+    required List<Rect> boxes,
+  }) async {
+    if (_copying || text.isEmpty) return;
+    final fromLive = _isLive;
+    final from = _stage;
 
     _copying = true;
     try {
-      await _clipboard.copy([for (final part in parts) part.text].join('\n'));
+      await _clipboard.copy(text);
     } catch (error) {
       if (kDebugMode) debugPrint('CamCopy: could not copy: $error');
       return;
     } finally {
       _copying = false;
     }
-    if (_disposed || _hidden || !_isLive) return;
+    if (_disposed || _hidden) return;
+    if (fromLive ? !_isLive : _stage != from) return;
 
     // The panel and the outline on the picture show exactly what went onto
     // the clipboard, even if a read finished while it was being copied.
     _parts = parts;
+    _copiedBoxes = boxes;
+    _clearChoice();
     _setStage(AppStage.copied);
-    unawaited(
-      _runCamera(_camera.pause).catchError((Object error) {
-        if (kDebugMode) debugPrint('CamCopy: could not hold the picture: $error');
-      }),
-    );
+    if (fromLive) {
+      unawaited(
+        _runCamera(_camera.pause).catchError((Object error) {
+          if (kDebugMode) {
+            debugPrint('CamCopy: could not hold the picture: $error');
+          }
+        }),
+      );
+    }
     unawaited(_vibration.buzz());
     unawaited(_sayQuietly('Copied'));
 
@@ -309,6 +461,32 @@ class AppController extends ChangeNotifier {
       // No voice installed: the message and the buzz still confirm the copy.
       if (kDebugMode) debugPrint('CamCopy: could not speak: $error');
     }
+  }
+
+  /// Boxes to outline the chosen words from [first] to [last]. When the place
+  /// of a word is not known, the whole parts they belong to.
+  List<Rect> _boxesOf(int first, int last) {
+    final words = _choice.sublist(first, last + 1);
+    return TextPart.outline(words) ??
+        {for (final part in _choiceParts.sublist(first, last + 1)) part.box}
+            .toList();
+  }
+
+  List<Rect> _pickedBoxes() {
+    final range = pickedRange;
+    return range == null ? const [] : _boxesOf(range.first, range.last);
+  }
+
+  /// The smallest box around all of [boxes].
+  static Rect _around(List<Rect> boxes) =>
+      boxes.reduce((all, box) => all.expandToInclude(box));
+
+  void _clearChoice() {
+    _choice = const [];
+    _choiceParts = const [];
+    _quickPicks = const [];
+    _pickFrom = null;
+    _pickTo = null;
   }
 
   void _endCopied() {
@@ -470,10 +648,10 @@ class AppController extends ChangeNotifier {
     }
     _logBlocks(found.length, inside.length);
 
-    final parts = <FoundText>[];
+    final parts = <TextPart>[];
     for (final block in _tracker.update(inside)) {
-      final text = TextCleaner.cleanBlock(block.text);
-      if (text.isNotEmpty) parts.add(FoundText(text, block.box));
+      final part = TextPart.fromBlock(block);
+      if (part != null) parts.add(part);
     }
 
     // While a finger is on the panel, its parts stay exactly as they are.
@@ -520,9 +698,11 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  /// Forgets everything read so far, for a fresh scan.
+  /// Forgets everything read and copied so far, for a fresh scan.
   void _clearReading() {
     _parts = const [];
+    _copiedBoxes = const [];
+    _clearChoice();
     _tracker.clear();
     _panelTouched = false;
     _writingCutOff = false;
@@ -530,7 +710,7 @@ class AppController extends ChangeNotifier {
     _clearReads = 0;
   }
 
-  static List<String> _textsOf(List<FoundText> parts) => [
+  static List<String> _textsOf(List<TextPart> parts) => [
     for (final part in parts) part.text,
   ];
 
@@ -579,6 +759,7 @@ class AppController extends ChangeNotifier {
       case AppStage.textFound:
       case AppStage.frozen:
       case AppStage.copied:
+      case AppStage.choosing:
         unawaited(_openCamera());
     }
   }

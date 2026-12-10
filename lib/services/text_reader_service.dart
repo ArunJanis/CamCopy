@@ -5,15 +5,30 @@ import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart
 
 import 'camera_service.dart';
 
+/// One word found in a picture.
+class FoundWord {
+  const FoundWord(this.text, this.box);
+
+  final String text;
+
+  /// Where the word sits in the upright picture, from (0, 0) at the top left
+  /// to (1, 1) at the bottom right.
+  final Rect box;
+}
+
 /// One block of text found in a picture.
 class FoundText {
-  const FoundText(this.text, this.box);
+  const FoundText(this.text, this.box, {this.words = const []});
 
   final String text;
 
   /// Where the block sits in the upright picture, from (0, 0) at the top left
   /// to (1, 1) at the bottom right.
   final Rect box;
+
+  /// The words of the block, line by line, in reading order. Empty when not
+  /// known.
+  final List<FoundWord> words;
 }
 
 /// Thin wrapper around Google ML Kit's on-device text recognition.
@@ -65,17 +80,23 @@ class TextReaderService {
     final turned = frame.rotation == 90 || frame.rotation == 270;
     final width = (turned ? frame.height : frame.width).toDouble();
     final height = (turned ? frame.width : frame.height).toDouble();
+    Rect inPicture(Rect box) => Rect.fromLTRB(
+      box.left / width,
+      box.top / height,
+      box.right / width,
+      box.bottom / height,
+    );
 
     return [
       for (final block in result.blocks)
         FoundText(
           block.text,
-          Rect.fromLTRB(
-            block.boundingBox.left / width,
-            block.boundingBox.top / height,
-            block.boundingBox.right / width,
-            block.boundingBox.bottom / height,
-          ),
+          inPicture(block.boundingBox),
+          words: [
+            for (final line in block.lines)
+              for (final word in line.elements)
+                FoundWord(word.text, inPicture(word.boundingBox)),
+          ],
         ),
     ];
   }

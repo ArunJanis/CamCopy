@@ -1,6 +1,6 @@
 # CamCopy - Point & Copy
 
-A camera app that copies printed text with one tap. Point the phone at a bill, a medicine label, a phone number or a newspaper, press **COPY ALL** or tap just the part you need, then paste the text into any app.
+A camera app that copies printed text with one tap. Point the phone at a bill, a medicine label, a phone number or a newspaper, press **COPY ALL** or tap just the part you need, then paste the text into any app. After a copy, **CHOOSE WORDS** lets you keep only some of the words, or pick out a phone number, amount or date with one tap.
 
 Built for older users: big buttons, large text, high contrast and no hidden gestures.
 

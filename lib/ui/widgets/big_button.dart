@@ -10,20 +10,21 @@ enum BigButtonKind {
   plain,
 }
 
-/// A full-width button with a large label and icon, easy to hit with shaky
-/// hands and easy to read with weak eyes. Never shorter than [minHeight].
-/// When [onPressed] is null it is shown as not ready and does nothing.
+/// A full-width button with a large label and an icon, easy to hit with
+/// shaky hands and easy to read with weak eyes. Never shorter than
+/// [minHeight]. When [onPressed] is null it is shown as not ready and does
+/// nothing. Leave out [icon] where two buttons share a row.
 class BigButton extends StatelessWidget {
   const BigButton({
     super.key,
     required this.label,
-    required this.icon,
+    this.icon,
     required this.onPressed,
     this.kind = BigButtonKind.main,
   });
 
   final String label;
-  final IconData icon;
+  final IconData? icon;
   final VoidCallback? onPressed;
   final BigButtonKind kind;
 
@@ -59,8 +60,10 @@ class BigButton extends StatelessWidget {
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Icon(icon, size: 32, color: foreground),
-                  const SizedBox(width: 14),
+                  if (icon case final icon?) ...[
+                    Icon(icon, size: 32, color: foreground),
+                    const SizedBox(width: 14),
+                  ],
                   Flexible(
                     child: Text(
                       label,
