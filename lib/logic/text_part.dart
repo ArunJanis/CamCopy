@@ -26,11 +26,11 @@ class PartWord {
 /// One part of the text in the panel: a cleaned block of writing, where it
 /// sits in the picture, and its words.
 class TextPart {
-  const TextPart(this.text, this.box, this.words);
+  const TextPart(this.text, this.box, this.words, {this.outline});
 
   /// A part made of [words], with lines broken where the words say.
-  TextPart.ofWords(List<PartWord> words, Rect box)
-    : this(joinWords(words), box, words);
+  TextPart.ofWords(List<PartWord> words, Rect box, {List<Rect>? outline})
+    : this(joinWords(words), box, words, outline: outline);
 
   /// Cleans one block found in the picture. Null when nothing readable is
   /// left. Each word gets its place in the picture when the reader's words
@@ -58,6 +58,13 @@ class TextPart {
 
   final List<PartWord> words;
 
+  /// Boxes that outline just this text on the picture, when it is only some
+  /// of the words of a block. Null when [box] outlines it.
+  final List<Rect>? outline;
+
+  /// The boxes to outline this part with on the picture.
+  List<Rect> get outlineBoxes => outline ?? [box];
+
   /// [words] as text: a new line before each word that starts one, and a
   /// space before every other word.
   static String joinWords(Iterable<PartWord> words) {
@@ -73,7 +80,7 @@ class TextPart {
 
   /// Boxes to outline [words] on the picture: one box for each run of
   /// words on the same line. Null when the place of any word is not known.
-  static List<Rect>? outline(Iterable<PartWord> words) {
+  static List<Rect>? outlineOf(Iterable<PartWord> words) {
     final boxes = <Rect>[];
     for (final word in words) {
       if (word.boxes.isEmpty) return null;

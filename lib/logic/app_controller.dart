@@ -93,6 +93,9 @@ class AppController extends ChangeNotifier {
   /// shaky double tap does not hit SCAN AGAIN by accident.
   static const Duration _doubleTapGuard = Duration(milliseconds: 800);
 
+  /// At most this many other pieces of writing are offered after a copy.
+  static const int _mostOthers = 12;
+
   /// Writing may poke out of the gold frame by this much, as a share of the
   /// picture, and still count as inside. Allows for the frame and the text
   /// boxes being a little off.
@@ -105,8 +108,12 @@ class AppController extends ChangeNotifier {
   /// reading order, each with where it sits in the picture.
   List<TextPart> _parts = const [];
 
-  /// While the picture is held: where the copied text sits in the picture.
-  List<Rect> _copiedBoxes = const [];
+  /// While the picture is held: other writing in the picture that can be
+  /// added to the copy, in reading order.
+  List<TextPart> _others = const [];
+
+  /// Every block found in the latest read, wherever it is in the picture.
+  List<FoundText> _lastFound = const [];
 
   final Completer<void> _openingShown = Completer<void>();
   Future<void> _cameraQueue = Future<void>.value();
@@ -182,10 +189,26 @@ class AppController extends ChangeNotifier {
   /// left to (1, 1) at the bottom right: the copied text, or while choosing,
   /// the words chosen so far. Empty while the camera is live.
   List<Rect> get copiedBoxes => switch (_stage) {
-    AppStage.copied || AppStage.frozen => _copiedBoxes,
+    AppStage.copied || AppStage.frozen => [
+      for (final part in _parts) ...part.outlineBoxes,
+    ],
     AppStage.choosing => _pickedBoxes(),
     _ => const [],
   };
+
+  /// After a copy: where each copied part sits in the picture, in the same
+  /// order as [parts]. Empty at other times.
+  List<Rect> get partBoxes =>
+      _afterCopy ? [for (final part in _parts) part.box] : const [];
+
+  /// After a copy: other writing in the picture that can be added to the
+  /// copy, in reading order. Empty at other times.
+  List<String> get others =>
+      _afterCopy ? [for (final piece in _others) piece.text] : const [];
+
+  /// Where each piece of [others] sits in the picture, in the same order.
+  List<Rect> get otherBoxes =>
+      _afterCopy ? [for (final piece in _others) piece.box] : const [];
 
   /// True when the copied text has more than one word, so the user can
   /// choose words from it.
@@ -283,11 +306,7 @@ class AppController extends ChangeNotifier {
   /// Reported by the COPY ALL button. Copies every part in the panel.
   Future<void> copyAll() async {
     if (_stage != AppStage.textFound || _parts.isEmpty) return;
-    await _copy(
-      text: text,
-      parts: _parts,
-      boxes: [for (final part in _parts) part.box],
-    );
+    await _copy(text: text, parts: _parts, others: _othersBesides(_parts));
   }
 
   /// Reported when the user taps one part in the panel. Copies only the part
@@ -296,7 +315,38 @@ class AppController extends ChangeNotifier {
     if (_stage != AppStage.textFound) return;
     if (index < 0 || index >= _parts.length) return;
     final part = _parts[index];
-    await _copy(text: part.text, parts: [part], boxes: [part.box]);
+    await _copy(
+      text: part.text,
+      parts: [part],
+      others: _othersBesides([part]),
+    );
+  }
+
+  /// Reported when the user taps other writing on the held picture, or in
+  /// the list under the copied text. Adds piece [index] of [others] to the
+  /// copy, in reading order.
+  Future<void> addOther(int index) async {
+    if (!_canChangeCopy || index < 0 || index >= _others.length) return;
+    final parts = _inReadingOrder([..._parts, _others[index]]);
+    await _copy(
+      text: _joinParts(parts),
+      parts: parts,
+      others: [..._others]..removeAt(index),
+    );
+  }
+
+  /// Reported when the user taps copied writing on the held picture, or in
+  /// the panel. Takes part [index] of [parts] out of the copy, unless it is
+  /// the only part copied.
+  Future<void> removePart(int index) async {
+    if (!_canChangeCopy || _parts.length < 2) return;
+    if (index < 0 || index >= _parts.length) return;
+    final parts = [..._parts]..removeAt(index);
+    await _copy(
+      text: _joinParts(parts),
+      parts: parts,
+      others: _inReadingOrder([..._others, _parts[index]]),
+    );
   }
 
   /// Reported by the CHOOSE WORDS button on the held picture. Lists every
@@ -344,8 +394,8 @@ class AppController extends ChangeNotifier {
     final boxes = _boxesOf(range.first, range.last);
     await _copy(
       text: TextPart.joinWords(words),
-      parts: [TextPart.ofWords(words, _around(boxes))],
-      boxes: boxes,
+      parts: [TextPart.ofWords(words, _around(boxes), outline: boxes)],
+      others: _others,
     );
   }
 
@@ -360,11 +410,11 @@ class AppController extends ChangeNotifier {
     // A pick usually covers whole words, but can be part of one, such as
     // the number in "Ph:9876543210".
     final part = pick.text == TextPart.joinWords(words)
-        ? TextPart.ofWords(words, box)
+        ? TextPart.ofWords(words, box, outline: boxes)
         : TextPart(pick.text, box, [
             PartWord(pick.text, boxes: [for (final w in words) ...w.boxes]),
-          ]);
-    await _copy(text: pick.text, parts: [part], boxes: boxes);
+          ], outline: boxes);
+    await _copy(text: pick.text, parts: [part], others: _others);
   }
 
   /// Reported by the BACK button of the word picker. Goes back to the held
@@ -402,17 +452,25 @@ class AppController extends ChangeNotifier {
       _stage == AppStage.frozen ||
       _stage == AppStage.choosing;
 
+  /// True after a copy, while the held picture shows what was copied.
+  bool get _afterCopy =>
+      _stage == AppStage.copied || _stage == AppStage.frozen;
+
+  /// True when the copy can be added to or taken from: after a copy, and
+  /// not straight after the last change, so a shaky double tap does not undo
+  /// it.
+  bool get _canChangeCopy => _afterCopy && !_justCopied;
+
   /// Puts [text] on the clipboard, holds the picture still, and confirms
   /// with a message, a buzz and the spoken word "Copied". The panel then
-  /// shows [parts] and the picture outlines [boxes].
+  /// shows [parts], with [others] offered to add.
   Future<void> _copy({
     required String text,
     required List<TextPart> parts,
-    required List<Rect> boxes,
+    required List<TextPart> others,
   }) async {
     if (_copying || text.isEmpty) return;
-    final fromLive = _isLive;
-    final from = _stage;
+    final from = _modeOf(_stage);
 
     _copying = true;
     try {
@@ -423,16 +481,16 @@ class AppController extends ChangeNotifier {
     } finally {
       _copying = false;
     }
-    if (_disposed || _hidden) return;
-    if (fromLive ? !_isLive : _stage != from) return;
+    if (_disposed || _hidden || _modeOf(_stage) != from) return;
 
     // The panel and the outline on the picture show exactly what went onto
     // the clipboard, even if a read finished while it was being copied.
     _parts = parts;
-    _copiedBoxes = boxes;
+    _others = others;
     _clearChoice();
-    _setStage(AppStage.copied);
-    if (fromLive) {
+    _stage = AppStage.copied;
+    notifyListeners();
+    if (from == _Mode.live) {
       unawaited(
         _runCamera(_camera.pause).catchError((Object error) {
           if (kDebugMode) {
@@ -467,7 +525,7 @@ class AppController extends ChangeNotifier {
   /// of a word is not known, the whole parts they belong to.
   List<Rect> _boxesOf(int first, int last) {
     final words = _choice.sublist(first, last + 1);
-    return TextPart.outline(words) ??
+    return TextPart.outlineOf(words) ??
         {for (final part in _choiceParts.sublist(first, last + 1)) part.box}
             .toList();
   }
@@ -480,6 +538,47 @@ class AppController extends ChangeNotifier {
   /// The smallest box around all of [boxes].
   static Rect _around(List<Rect> boxes) =>
       boxes.reduce((all, box) => all.expandToInclude(box));
+
+  /// Everything readable in the picture apart from [copied]: the other
+  /// parts in the panel, and any other writing the latest read found with
+  /// its middle inside the frame, even if it is cut off or was read only
+  /// once.
+  List<TextPart> _othersBesides(List<TextPart> copied) {
+    final others = [
+      for (final part in _parts)
+        if (!copied.contains(part)) part,
+    ];
+    for (final block in _lastFound) {
+      if (!_readingArea.contains(block.box.center)) continue;
+      if (_parts.any((part) => _samePlace(part.box, block.box))) continue;
+      final piece = TextPart.fromBlock(block);
+      if (piece != null) others.add(piece);
+    }
+    return _inReadingOrder(others).take(_mostOthers).toList();
+  }
+
+  /// True when two boxes are most likely the same writing.
+  static bool _samePlace(Rect a, Rect b) =>
+      a.contains(b.center) || b.contains(a.center);
+
+  /// [parts] top to bottom, then left to right.
+  static List<TextPart> _inReadingOrder(Iterable<TextPart> parts) {
+    int row(TextPart part) => (part.box.top / 0.03).floor();
+    return parts.toList()..sort((a, b) {
+      final byRow = row(a).compareTo(row(b));
+      return byRow != 0 ? byRow : a.box.left.compareTo(b.box.left);
+    });
+  }
+
+  static String _joinParts(List<TextPart> parts) =>
+      [for (final part in parts) part.text].join('\n');
+
+  static _Mode _modeOf(AppStage stage) => switch (stage) {
+    AppStage.live || AppStage.textFound => _Mode.live,
+    AppStage.copied || AppStage.frozen => _Mode.afterCopy,
+    AppStage.choosing => _Mode.choosing,
+    _ => _Mode.other,
+  };
 
   void _clearChoice() {
     _choice = const [];
@@ -637,6 +736,7 @@ class AppController extends ChangeNotifier {
   void _offer(List<FoundText> found) {
     if (!_isLive) return;
 
+    _lastFound = found;
     final inside = <FoundText>[];
     var cutOff = false;
     for (final block in found) {
@@ -701,7 +801,8 @@ class AppController extends ChangeNotifier {
   /// Forgets everything read and copied so far, for a fresh scan.
   void _clearReading() {
     _parts = const [];
-    _copiedBoxes = const [];
+    _others = const [];
+    _lastFound = const [];
     _clearChoice();
     _tracker.clear();
     _panelTouched = false;
@@ -783,3 +884,6 @@ class AppController extends ChangeNotifier {
     super.dispose();
   }
 }
+
+/// What the user is doing, as far as copying is concerned.
+enum _Mode { live, afterCopy, choosing, other }

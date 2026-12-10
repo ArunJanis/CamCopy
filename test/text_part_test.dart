@@ -63,7 +63,7 @@ void main() {
       PartWord('98765', boxes: [at(0.3, 0.2)]),
       PartWord('43210', boxes: [at(0.4, 0.2)]),
     ];
-    expect(TextPart.outline(words), [
+    expect(TextPart.outlineOf(words), [
       at(0.3, 0.2).expandToInclude(at(0.4, 0.2)),
     ]);
   });
@@ -74,13 +74,13 @@ void main() {
       PartWord('+91', boxes: [at(0.1, 0.25)], startsLine: true),
       PartWord('98765', boxes: [at(0.2, 0.25)]),
     ];
-    expect(TextPart.outline(words), [
+    expect(TextPart.outlineOf(words), [
       at(0.5, 0.2),
       at(0.1, 0.25).expandToInclude(at(0.2, 0.25)),
     ]);
   });
 
   test('cannot outline a word whose place is not known', () {
-    expect(TextPart.outline(const [PartWord('Call')]), isNull);
+    expect(TextPart.outlineOf(const [PartWord('Call')]), isNull);
   });
 }

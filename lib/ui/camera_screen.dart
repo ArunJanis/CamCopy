@@ -12,8 +12,9 @@ import 'widgets/big_button.dart';
 /// Main screen: the camera picture with a gold frame, a light panel listing
 /// the parts of text found inside the frame, and one big button under it:
 /// COPY ALL while scanning, SCAN AGAIN once text has been copied. Tapping
-/// one part in the panel copies just that part. Once text is copied, CHOOSE
-/// WORDS opens a word picker with BACK and COPY buttons.
+/// one part in the panel copies just that part. Once text is copied, other
+/// writing in the picture can be tapped to add it, and CHOOSE WORDS opens a
+/// word picker with BACK and COPY buttons.
 class CameraScreen extends StatelessWidget {
   const CameraScreen({super.key});
 
@@ -39,7 +40,15 @@ class CameraScreen extends StatelessWidget {
       final held =
           stage == AppStage.copied || stage == AppStage.frozen || choosing;
       final canCopy = stage == AppStage.textFound;
+      final afterCopy = stage == AppStage.copied || stage == AppStage.frozen;
       final picked = controller.pickedRange;
+      final canRemove = afterCopy && controller.parts.length > 1;
+      final choices = <_Choice>[
+        for (final (index, box) in controller.partBoxes.indexed)
+          (box: box, copied: true, onTap: () => controller.removePart(index)),
+        for (final (index, box) in controller.otherBoxes.indexed)
+          (box: box, copied: false, onTap: () => controller.addOther(index)),
+      ];
       body = Column(
         children: [
           Expanded(
@@ -47,10 +56,12 @@ class CameraScreen extends StatelessWidget {
               fit: StackFit.expand,
               children: [
                 _CameraArea(
+                  key: const Key('picture'),
                   previewSize: previewSize,
                   preview: controller.buildPreview(),
                   showFrame: !held,
                   highlights: controller.copiedBoxes,
+                  choices: choices,
                   onTapAt: held ? null : controller.focusAt,
                   onReadingArea: controller.setReadingArea,
                 ),
@@ -72,10 +83,16 @@ class CameraScreen extends StatelessWidget {
                     parts: controller.parts,
                     copied: held,
                     writingCutOff: controller.writingCutOff,
-                    onTapPart: canCopy ? controller.copyPart : null,
+                    onTapPart: canCopy
+                        ? controller.copyPart
+                        : canRemove
+                        ? controller.removePart
+                        : null,
                     onChooseWords: controller.canChooseWords
                         ? controller.chooseWords
                         : null,
+                    others: controller.others,
+                    onTapOther: afterCopy ? controller.addOther : null,
                     onTouch: controller.touchingPanel,
                   ),
             button: choosing
@@ -161,16 +178,24 @@ class _CoverFit {
       value < 0.0 ? 0.0 : (value > 1.0 ? 1.0 : value);
 }
 
+/// A piece of writing on the held picture that can be tapped: [box] runs
+/// from (0, 0) to (1, 1) on the picture, and [copied] is true when it is
+/// part of the copy.
+typedef _Choice = ({Rect box, bool copied, VoidCallback onTap});
+
 /// The camera picture with the gold reading frame. Tapping focuses on that
 /// spot and shows a gold ring there so the user sees the tap worked. While
-/// the picture is held still, the frame is hidden, taps do nothing, and the
-/// copied text is outlined in gold.
+/// the picture is held still, the frame is hidden and the copied text is
+/// outlined in gold. After a copy, other writing is outlined in white, and
+/// tapping a piece of writing adds it to the copy or takes it out.
 class _CameraArea extends StatefulWidget {
   const _CameraArea({
+    super.key,
     required this.previewSize,
     required this.preview,
     required this.showFrame,
     required this.highlights,
+    required this.choices,
     required this.onTapAt,
     required this.onReadingArea,
   });
@@ -179,8 +204,12 @@ class _CameraArea extends StatefulWidget {
   final Widget preview;
   final bool showFrame;
 
-  /// Boxes to outline, on the picture from (0, 0) to (1, 1).
+  /// Boxes to outline in gold, on the picture from (0, 0) to (1, 1).
   final List<Rect> highlights;
+
+  /// Writing that can be tapped on the held picture. Empty while scanning.
+  final List<_Choice> choices;
+
   final ValueChanged<Offset>? onTapAt;
   final ValueChanged<Rect> onReadingArea;
 
@@ -191,6 +220,10 @@ class _CameraArea extends StatefulWidget {
 class _CameraAreaState extends State<_CameraArea> {
   /// Gap between the edge of the camera area and the gold frame.
   static const double _frameGap = 20;
+
+  /// A tap counts for a piece of writing anywhere in a box at least this
+  /// big around it, so short words are easy to hit.
+  static const double _fingertip = 64;
 
   Offset? _ringAt;
   int _taps = 0;
@@ -206,11 +239,39 @@ class _CameraAreaState extends State<_CameraArea> {
     });
   }
 
+  /// The piece of writing the user most likely meant to tap at [position]:
+  /// of those whose box, grown to at least a fingertip, holds the tap, the
+  /// one whose middle is nearest.
+  static _Choice? _choiceAt(
+    Offset position,
+    List<_Choice> choices,
+    _CoverFit fit,
+  ) {
+    _Choice? best;
+    var bestDistance = double.infinity;
+    for (final choice in choices) {
+      final box = fit.rectToScreen(choice.box);
+      final target = Rect.fromCenter(
+        center: box.center,
+        width: math.max(box.width + 16, _fingertip),
+        height: math.max(box.height + 16, _fingertip),
+      );
+      if (!target.contains(position)) continue;
+      final distance = (box.center - position).distance;
+      if (distance < bestDistance) {
+        best = choice;
+        bestDistance = distance;
+      }
+    }
+    return best;
+  }
+
   @override
   Widget build(BuildContext context) {
     final picture = widget.previewSize;
     final topInset = MediaQuery.paddingOf(context).top;
     final onTapAt = widget.onTapAt;
+    final choices = widget.choices;
     final ring = onTapAt == null ? null : _ringAt;
 
     return LayoutBuilder(
@@ -225,17 +286,29 @@ class _CameraAreaState extends State<_CameraArea> {
         );
         _reportReadingArea(fit.rectToPicture(frame));
 
+        final GestureTapUpCallback? onTapUp;
+        if (choices.isNotEmpty) {
+          onTapUp = (details) =>
+              _choiceAt(details.localPosition, choices, fit)?.onTap();
+        } else if (onTapAt != null) {
+          onTapUp = (details) {
+            onTapAt(fit.toPicture(details.localPosition));
+            setState(() {
+              _ringAt = details.localPosition;
+              _taps++;
+            });
+          };
+        } else {
+          onTapUp = null;
+        }
+        final others = [
+          for (final choice in choices)
+            if (!choice.copied) fit.rectToScreen(choice.box),
+        ];
+
         return GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTapUp: onTapAt == null
-              ? null
-              : (details) {
-                  onTapAt(fit.toPicture(details.localPosition));
-                  setState(() {
-                    _ringAt = details.localPosition;
-                    _taps++;
-                  });
-                },
+          onTapUp: onTapUp,
           child: Stack(
             fit: StackFit.expand,
             children: [
@@ -253,13 +326,16 @@ class _CameraAreaState extends State<_CameraArea> {
                 IgnorePointer(
                   child: CustomPaint(painter: _FramePainter(frame)),
                 ),
-              if (widget.highlights.isNotEmpty)
+              if (widget.highlights.isNotEmpty || others.isNotEmpty)
                 IgnorePointer(
                   child: CustomPaint(
-                    painter: _HighlightPainter([
-                      for (final box in widget.highlights)
-                        fit.rectToScreen(box),
-                    ]),
+                    painter: _HighlightPainter(
+                      copied: [
+                        for (final box in widget.highlights)
+                          fit.rectToScreen(box),
+                      ],
+                      others: others,
+                    ),
                   ),
                 ),
               if (ring != null)
@@ -324,16 +400,33 @@ class _FramePainter extends CustomPainter {
   bool shouldRepaint(_FramePainter oldDelegate) => oldDelegate.frame != frame;
 }
 
-/// Gold outline around each piece of copied text on the held picture, with
-/// a dark edge so it stays visible on white paper.
+/// Outlines on the held picture: gold around the copied text, and thin
+/// white around other writing that can be added. Both have a dark edge so
+/// they stay visible on white paper.
 class _HighlightPainter extends CustomPainter {
-  _HighlightPainter(this.boxes);
+  _HighlightPainter({required this.copied, required this.others});
 
   /// Boxes on screen.
-  final List<Rect> boxes;
+  final List<Rect> copied;
+  final List<Rect> others;
 
   @override
   void paint(Canvas canvas, Size size) {
+    final thinEdge = Paint()
+      ..color = const Color(0x99000000)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 7;
+    final white = Paint()
+      ..color = Brand.white
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 3;
+    for (final box in others) {
+      final outline = _outline(box);
+      canvas
+        ..drawRRect(outline, thinEdge)
+        ..drawRRect(outline, white);
+    }
+
     final wash = Paint()..color = Brand.goldWash;
     final edge = Paint()
       ..color = const Color(0x99000000)
@@ -343,12 +436,8 @@ class _HighlightPainter extends CustomPainter {
       ..color = Brand.gold
       ..style = PaintingStyle.stroke
       ..strokeWidth = 5;
-
-    for (final box in boxes) {
-      final outline = RRect.fromRectAndRadius(
-        box.inflate(8),
-        const Radius.circular(10),
-      );
+    for (final box in copied) {
+      final outline = _outline(box);
       canvas
         ..drawRRect(outline, wash)
         ..drawRRect(outline, edge)
@@ -356,13 +445,19 @@ class _HighlightPainter extends CustomPainter {
     }
   }
 
+  static RRect _outline(Rect box) =>
+      RRect.fromRectAndRadius(box.inflate(8), const Radius.circular(10));
+
   @override
-  bool shouldRepaint(_HighlightPainter oldDelegate) {
-    if (oldDelegate.boxes.length != boxes.length) return true;
-    for (var i = 0; i < boxes.length; i++) {
-      if (oldDelegate.boxes[i] != boxes[i]) return true;
+  bool shouldRepaint(_HighlightPainter oldDelegate) =>
+      !_same(oldDelegate.copied, copied) || !_same(oldDelegate.others, others);
+
+  static bool _same(List<Rect> a, List<Rect> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
     }
-    return false;
+    return true;
   }
 }
 
@@ -424,8 +519,9 @@ class _BottomArea extends StatelessWidget {
 
 /// Light panel listing the parts of text found, or a hint when there are
 /// none. Each part can be tapped to copy just that part. After a copy it
-/// lists only what was copied. It keeps the same height whatever it shows,
-/// so the camera picture above it never jumps.
+/// lists what was copied, then other writing in the picture that can be
+/// tapped to add it. It keeps the same height whatever it shows, so the
+/// camera picture above it never jumps.
 class _TextPanel extends StatelessWidget {
   const _TextPanel({
     required this.parts,
@@ -433,6 +529,8 @@ class _TextPanel extends StatelessWidget {
     required this.writingCutOff,
     required this.onTapPart,
     required this.onChooseWords,
+    required this.others,
+    required this.onTapOther,
     required this.onTouch,
   });
 
@@ -444,12 +542,19 @@ class _TextPanel extends StatelessWidget {
   /// True when writing is in view but does not fit inside the frame.
   final bool writingCutOff;
 
-  /// Called with the position of the part tapped, or null while parts
-  /// cannot be copied.
+  /// Called with the position of the part tapped: to copy it while
+  /// scanning, or to take it out of the copy afterwards. Null while tapping
+  /// a part does nothing.
   final ValueChanged<int>? onTapPart;
 
   /// Opens the word picker, or null when it is not offered.
   final VoidCallback? onChooseWords;
+
+  /// After a copy: other writing in the picture that can be added.
+  final List<String> others;
+
+  /// Called with the position in [others] of the writing tapped.
+  final ValueChanged<int>? onTapOther;
 
   /// Called when a finger goes onto the list and when the last one leaves.
   final ValueChanged<bool> onTouch;
@@ -460,6 +565,7 @@ class _TextPanel extends StatelessWidget {
     final height = math.min(math.max(screenHeight * 0.26, 150.0), 320.0);
     final onTapPart = this.onTapPart;
     final onChooseWords = this.onChooseWords;
+    final onTapOther = this.onTapOther;
 
     final Widget content;
     if (parts.isEmpty) {
@@ -483,13 +589,25 @@ class _TextPanel extends StatelessWidget {
                 if (index > 0) const SizedBox(height: 10),
                 _PartRow(
                   text: part,
-                  copied: copied,
+                  kind: copied ? _RowKind.copied : _RowKind.copy,
                   onTap: onTapPart == null ? null : () => onTapPart(index),
                 ),
               ],
               if (onChooseWords != null) ...[
                 const SizedBox(height: 12),
                 _ChooseWordsButton(onPressed: onChooseWords),
+              ],
+              if (others.isNotEmpty) ...[
+                const SizedBox(height: 18),
+                const _PanelHeading('More in the picture. Tap one to add it.'),
+                for (final (index, other) in others.indexed) ...[
+                  if (index > 0) const SizedBox(height: 10),
+                  _PartRow(
+                    text: other,
+                    kind: _RowKind.add,
+                    onTap: onTapOther == null ? null : () => onTapOther(index),
+                  ),
+                ],
               ],
             ],
           ),
@@ -845,18 +963,25 @@ class _PanelHint extends StatelessWidget {
   }
 }
 
-/// One part of the text in the panel: a white card with a copy sign that
-/// copies just this part when tapped. After a copy it has a gold edge and a
-/// tick, and does nothing when tapped.
+/// What a row of the text panel stands for.
+enum _RowKind {
+  /// While scanning: tapping copies just this part.
+  copy,
+
+  /// After a copy: this part is copied. Gold edge and a tick.
+  copied,
+
+  /// After a copy: other writing in the picture. Tapping adds it.
+  add,
+}
+
+/// One part of the text in the panel: a white card with a sign at the end
+/// that shows what tapping it does.
 class _PartRow extends StatelessWidget {
-  const _PartRow({
-    required this.text,
-    required this.copied,
-    required this.onTap,
-  });
+  const _PartRow({required this.text, required this.kind, required this.onTap});
 
   final String text;
-  final bool copied;
+  final _RowKind kind;
   final VoidCallback? onTap;
 
   /// Never shorter than this, so it is easy to hit.
@@ -864,6 +989,7 @@ class _PartRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final copied = kind == _RowKind.copied;
     return Material(
       color: Brand.white,
       clipBehavior: Clip.antiAlias,
@@ -895,9 +1021,11 @@ class _PartRow extends StatelessWidget {
                 const SizedBox(width: 12),
                 ExcludeSemantics(
                   child: Icon(
-                    copied
-                        ? Icons.check_circle_rounded
-                        : Icons.content_copy_rounded,
+                    switch (kind) {
+                      _RowKind.copy => Icons.content_copy_rounded,
+                      _RowKind.copied => Icons.check_circle_rounded,
+                      _RowKind.add => Icons.add_circle_outline_rounded,
+                    },
                     size: 30,
                     color: Brand.navy,
                   ),
@@ -965,35 +1093,38 @@ class _CopiedMessage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Center(
-      child: Semantics(
-        liveRegion: true,
-        label: 'Copied',
-        excludeSemantics: true,
-        child: Container(
-          margin: const EdgeInsets.all(24),
-          padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 22),
-          decoration: BoxDecoration(
-            color: const Color(0xEB02142C),
-            borderRadius: BorderRadius.circular(28),
-            border: Border.all(color: Brand.gold, width: 4),
-          ),
-          child: const Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.check_circle_rounded, color: Brand.gold, size: 56),
-              SizedBox(width: 16),
-              Flexible(
-                child: Text(
-                  'Copied',
-                  style: TextStyle(
-                    color: Brand.white,
-                    fontSize: 42,
-                    fontWeight: FontWeight.w800,
+    // Taps go through to the writing on the picture underneath.
+    return IgnorePointer(
+      child: Center(
+        child: Semantics(
+          liveRegion: true,
+          label: 'Copied',
+          excludeSemantics: true,
+          child: Container(
+            margin: const EdgeInsets.all(24),
+            padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 22),
+            decoration: BoxDecoration(
+              color: const Color(0xEB02142C),
+              borderRadius: BorderRadius.circular(28),
+              border: Border.all(color: Brand.gold, width: 4),
+            ),
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.check_circle_rounded, color: Brand.gold, size: 56),
+                SizedBox(width: 16),
+                Flexible(
+                  child: Text(
+                    'Copied',
+                    style: TextStyle(
+                      color: Brand.white,
+                      fontSize: 42,
+                      fontWeight: FontWeight.w800,
+                    ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

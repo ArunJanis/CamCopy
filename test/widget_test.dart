@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:camcopy/logic/app_controller.dart';
@@ -178,6 +179,21 @@ FoundText found(
 }
 
 final phoneNumber = found('Call 98765 43210');
+
+/// Where [point] on the camera picture, from (0, 0) to (1, 1), shows on
+/// screen.
+Offset onPicture(WidgetTester tester, Offset point) {
+  final area = tester.getRect(find.byKey(const Key('picture')));
+  const picture = Size(720, 1280);
+  final scale = math.max(
+    area.width / picture.width,
+    area.height / picture.height,
+  );
+  final shown = picture * scale;
+  final left = area.left + (area.width - shown.width) / 2;
+  final top = area.top + (area.height - shown.height) / 2;
+  return Offset(left + point.dx * shown.width, top + point.dy * shown.height);
+}
 
 AppController makeController({
   FakeCamera? camera,
@@ -687,8 +703,9 @@ void main() {
       expect(controller.parts, ['City Hospital']);
       expect(controller.copiedBoxes, [hospital.box]);
       expect(find.text('City Hospital'), findsOneWidget);
-      expect(find.text('Call 98765 43210'), findsNothing);
       expect(find.text('To copy just one part, tap it.'), findsNothing);
+      // The other part is still offered, to add if wanted.
+      expect(controller.others, ['Call 98765 43210']);
       expect(vibration.buzzes, 1);
       expect(speech.said, ['Copied']);
       await close(tester);
@@ -853,6 +870,71 @@ void main() {
 
       expect(controller.stage, AppStage.copied);
       expect(find.text('CHOOSE WORDS'), findsNothing);
+      await close(tester);
+    });
+
+    testWidgets('other writing in the panel can be added after a copy', (
+      tester,
+    ) async {
+      const hospital = FoundText(
+        'City Hospital',
+        Rect.fromLTRB(0.2, 0.50, 0.8, 0.54),
+      );
+      await openWithText(tester, blocks: [phoneNumber, hospital]);
+      await tester.ensureVisible(find.text('City Hospital'));
+      await tester.pump();
+      await tester.tap(find.text('City Hospital'));
+      await tester.pump(const Duration(milliseconds: 900));
+      expect(
+        find.text('More in the picture. Tap one to add it.'),
+        findsOneWidget,
+      );
+
+      await tester.ensureVisible(find.text('Call 98765 43210'));
+      await tester.pump();
+      await tester.tap(find.text('Call 98765 43210'));
+      await tester.pump();
+      expect(clipboard.copied.last, 'Call 98765 43210\nCity Hospital');
+      expect(controller.parts, ['Call 98765 43210', 'City Hospital']);
+      expect(controller.others, isEmpty);
+      expect(controller.stage, AppStage.copied);
+      await close(tester);
+    });
+
+    testWidgets('writing tapped on the held picture is added or taken out', (
+      tester,
+    ) async {
+      await openWithText(tester);
+      // Read once only, so never shown in the panel while scanning.
+      const chip = FoundText('i7', Rect.fromLTRB(0.6, 0.52, 0.7, 0.56));
+      // Mostly outside the frame, so never offered.
+      const edge = FoundText('rma', Rect.fromLTRB(0.0, 0.45, 0.02, 0.47));
+      reader.next = [phoneNumber, chip, edge];
+      camera.sendFrame();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(controller.parts, ['Call 98765 43210']);
+
+      await tester.tap(find.text('COPY ALL'));
+      await tester.pump(const Duration(milliseconds: 900));
+      expect(controller.others, ['i7']);
+
+      await tester.tapAt(onPicture(tester, chip.box.center));
+      await tester.pump(const Duration(milliseconds: 900));
+      expect(clipboard.copied.last, 'Call 98765 43210\ni7');
+      expect(controller.parts, ['Call 98765 43210', 'i7']);
+
+      // Tapping copied writing takes it out again.
+      await tester.tapAt(onPicture(tester, phoneNumber.box.center));
+      await tester.pump(const Duration(milliseconds: 900));
+      expect(clipboard.copied.last, 'i7');
+      expect(controller.parts, ['i7']);
+      expect(controller.others, ['Call 98765 43210']);
+
+      // The last copied piece always stays.
+      await tester.tapAt(onPicture(tester, chip.box.center));
+      await tester.pump();
+      expect(clipboard.copied.last, 'i7');
+      expect(controller.parts, ['i7']);
       await close(tester);
     });
   });
