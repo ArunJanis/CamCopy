@@ -148,9 +148,9 @@ class FakeVibration implements VibrationService {
   }
 }
 
-/// A block of text in the middle of the picture.
+/// A block of text in the middle of the picture, well inside the frame.
 FoundText found(String text) =>
-    FoundText(text, const Rect.fromLTRB(0.2, 0.40, 0.8, 0.46));
+    FoundText(text, const Rect.fromLTRB(0.2, 0.44, 0.8, 0.48));
 
 final phoneNumber = found('Call 98765 43210');
 
@@ -358,6 +358,60 @@ void main() {
       controller.dispose();
     });
 
+    testWidgets('ignores writing cut off by the edge of the frame', (
+      tester,
+    ) async {
+      await goLive(tester);
+      controller.setReadingArea(const Rect.fromLTRB(0.1, 0.1, 0.9, 0.9));
+      reader.next = [
+        phoneNumber,
+        const FoundText('rma', Rect.fromLTRB(0.0, 0.6, 0.15, 0.65)),
+        const FoundText('MATHEMAT', Rect.fromLTRB(0.3, 0.85, 0.95, 0.92)),
+      ];
+
+      camera.sendFrame();
+      await tester.pump(const Duration(milliseconds: 500));
+      camera.sendFrame();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(controller.parts, ['Call 98765 43210']);
+      expect(controller.writingCutOff, isFalse);
+
+      controller.dispose();
+    });
+
+    testWidgets('asks to move back when the writing is cut off', (
+      tester,
+    ) async {
+      await goLive(tester);
+      controller.setReadingArea(const Rect.fromLTRB(0.1, 0.1, 0.9, 0.9));
+      const words = 'Take one tablet twice a day';
+      reader.next = [
+        const FoundText(words, Rect.fromLTRB(0.05, 0.5, 0.7, 0.55)),
+      ];
+
+      camera.sendFrame();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(controller.writingCutOff, isFalse);
+      camera.sendFrame();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(controller.writingCutOff, isTrue);
+      expect(controller.text, isEmpty);
+
+      // The phone moves back and the writing now fits inside the frame.
+      reader.next = [
+        const FoundText(words, Rect.fromLTRB(0.15, 0.5, 0.8, 0.55)),
+      ];
+      camera.sendFrame();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(controller.writingCutOff, isTrue);
+      camera.sendFrame();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(controller.text, words);
+      expect(controller.writingCutOff, isFalse);
+
+      controller.dispose();
+    });
+
     testWidgets('accepts two reads that differ by one misread letter', (
       tester,
     ) async {
@@ -441,7 +495,7 @@ void main() {
     });
   });
 
-  group('copying', () {
+  group('camera screen', () {
     late FakeCamera camera;
     late FakeReader reader;
     late FakeClipboard clipboard;
@@ -449,8 +503,12 @@ void main() {
     late FakeVibration vibration;
     late AppController controller;
 
-    /// Opens the app on the camera screen with the phone number in view.
-    Future<void> openWithText(WidgetTester tester, {bool showText = true}) async {
+    /// Opens the app on the camera screen and shows [blocks] in the panel.
+    Future<void> openWithText(
+      WidgetTester tester, {
+      List<FoundText>? blocks,
+      bool showText = true,
+    }) async {
       camera = FakeCamera();
       reader = FakeReader();
       clipboard = FakeClipboard();
@@ -474,7 +532,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 1600));
       await tester.pump(const Duration(milliseconds: 600));
       if (!showText) return;
-      reader.next = [phoneNumber];
+      reader.next = blocks ?? [phoneNumber];
       camera.sendFrame();
       await tester.pump(const Duration(milliseconds: 500));
       camera.sendFrame();
@@ -488,12 +546,12 @@ void main() {
       controller.dispose();
     }
 
-    testWidgets('COPY cannot be pressed while no text is found', (
+    testWidgets('COPY ALL cannot be pressed while no text is found', (
       tester,
     ) async {
       await openWithText(tester, showText: false);
 
-      await tester.tap(find.text('COPY'));
+      await tester.tap(find.text('COPY ALL'));
       await tester.pump();
 
       expect(clipboard.copied, isEmpty);
@@ -501,16 +559,17 @@ void main() {
       await close(tester);
     });
 
-    testWidgets('COPY copies, holds the picture and confirms three ways', (
+    testWidgets('COPY ALL copies, holds the picture and confirms three ways', (
       tester,
     ) async {
       await openWithText(tester);
 
-      await tester.tap(find.text('COPY'));
+      await tester.tap(find.text('COPY ALL'));
       await tester.pump();
 
       expect(clipboard.copied, ['Call 98765 43210']);
       expect(controller.stage, AppStage.copied);
+      expect(controller.copiedBoxes, [phoneNumber.box]);
       expect(camera.paused, isTrue);
       expect(vibration.buzzes, 1);
       expect(speech.said, ['Copied']);
@@ -535,7 +594,7 @@ void main() {
 
     testWidgets('SCAN AGAIN goes back to the live camera', (tester) async {
       await openWithText(tester);
-      await tester.tap(find.text('COPY'));
+      await tester.tap(find.text('COPY ALL'));
       await tester.pump(const Duration(milliseconds: 900));
 
       await tester.tap(find.text('SCAN AGAIN'));
@@ -544,7 +603,8 @@ void main() {
       expect(controller.stage, AppStage.live);
       expect(camera.paused, isFalse);
       expect(controller.text, isEmpty);
-      expect(find.text('COPY'), findsOneWidget);
+      expect(controller.copiedBoxes, isEmpty);
+      expect(find.text('COPY ALL'), findsOneWidget);
       expect(find.text('Point the camera at some writing'), findsOneWidget);
 
       // Reading starts again.
@@ -556,18 +616,97 @@ void main() {
       await close(tester);
     });
 
-    testWidgets('a shaky double tap on COPY does not undo the copy', (
+    testWidgets('a shaky double tap on COPY ALL does not undo the copy', (
       tester,
     ) async {
       await openWithText(tester);
 
-      await tester.tap(find.text('COPY'));
+      await tester.tap(find.text('COPY ALL'));
       await tester.pump(const Duration(milliseconds: 150));
       await tester.tap(find.text('SCAN AGAIN'));
       await tester.pump();
 
       expect(controller.stage, AppStage.copied);
       expect(clipboard.copied, hasLength(1));
+      await close(tester);
+    });
+
+    testWidgets('tapping one part copies just that part', (tester) async {
+      const hospital = FoundText(
+        'City Hospital',
+        Rect.fromLTRB(0.2, 0.50, 0.8, 0.54),
+      );
+      await openWithText(tester, blocks: [phoneNumber, hospital]);
+      expect(controller.parts, ['Call 98765 43210', 'City Hospital']);
+      expect(find.text('To copy just one part, tap it.'), findsOneWidget);
+
+      await tester.ensureVisible(find.text('City Hospital'));
+      await tester.pump();
+      await tester.tap(find.text('City Hospital'));
+      await tester.pump();
+
+      expect(clipboard.copied, ['City Hospital']);
+      expect(controller.stage, AppStage.copied);
+      expect(controller.parts, ['City Hospital']);
+      expect(controller.copiedBoxes, [hospital.box]);
+      expect(find.text('City Hospital'), findsOneWidget);
+      expect(find.text('Call 98765 43210'), findsNothing);
+      expect(find.text('To copy just one part, tap it.'), findsNothing);
+      expect(vibration.buzzes, 1);
+      expect(speech.said, ['Copied']);
+      await close(tester);
+    });
+
+    testWidgets('the parts hold still while a finger is on the panel', (
+      tester,
+    ) async {
+      await openWithText(tester);
+      final finger = await tester.startGesture(
+        tester.getCenter(find.text('Call 98765 43210')),
+      );
+
+      // The writing leaves the frame while the finger is down.
+      reader.next = const [];
+      camera.sendFrame();
+      await tester.pump(const Duration(milliseconds: 500));
+      camera.sendFrame();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(controller.parts, ['Call 98765 43210']);
+      expect(controller.stage, AppStage.textFound);
+
+      // Once the finger slides off without a tap, the panel catches up.
+      await finger.cancel();
+      camera.sendFrame();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(controller.parts, isEmpty);
+      expect(controller.stage, AppStage.live);
+      expect(clipboard.copied, isEmpty);
+      await close(tester);
+    });
+
+    testWidgets('the panel asks to hold the phone further away', (
+      tester,
+    ) async {
+      await openWithText(tester, showText: false);
+      reader.next = [
+        const FoundText(
+          'Take one tablet twice a day',
+          Rect.fromLTRB(0.0, 0.45, 0.6, 0.5),
+        ),
+      ];
+      camera.sendFrame();
+      await tester.pump(const Duration(milliseconds: 500));
+      camera.sendFrame();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      expect(
+        find.text(
+          'Hold the phone a little further away so all the writing '
+          'fits inside the gold corners',
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Point the camera at some writing'), findsNothing);
       await close(tester);
     });
   });

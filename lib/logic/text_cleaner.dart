@@ -9,17 +9,19 @@
 ///   numbers and amounts stay exactly as printed.
 /// * Keeps separate blocks of text on separate lines.
 abstract final class TextCleaner {
-  static String clean(Iterable<String> blocks) {
-    final cleaned = <String>[];
-    for (final block in blocks) {
-      final lines = block
-          .split('\n')
-          .map(_tidy)
-          .where(_hasLetterOrDigit)
-          .toList();
-      if (lines.isNotEmpty) cleaned.add(_joinBrokenLines(lines));
-    }
-    return cleaned.join('\n');
+  /// Cleans every block and puts each one on its own line, leaving out
+  /// blocks with nothing readable in them.
+  static String clean(Iterable<String> blocks) =>
+      blocks.map(cleanBlock).where((block) => block.isNotEmpty).join('\n');
+
+  /// Cleans one block of text. Empty when the block has nothing readable.
+  static String cleanBlock(String block) {
+    final lines = block
+        .split('\n')
+        .map(_tidy)
+        .where(_hasLetterOrDigit)
+        .toList();
+    return lines.isEmpty ? '' : _joinBrokenLines(lines);
   }
 
   static final RegExp _spaces = RegExp(r'[ \t ]+');

@@ -23,6 +23,13 @@ abstract final class Brand {
   /// Light red that stays readable on navy.
   static const Color alert = Color(0xFFFFB4AB);
 
+  /// Warm grey edge around each part of the text panel. Dark enough to see
+  /// clearly against [paper] and [white] (about 4 to 1).
+  static const Color edge = Color(0xFF847B6B);
+
+  /// Light gold wash over the copied text on the held picture.
+  static const Color goldWash = Color(0x40F1B529);
+
   /// Light status bar and navigation bar icons over navy.
   static const SystemUiOverlayStyle systemBars = SystemUiOverlayStyle(
     statusBarColor: Color(0x00000000),

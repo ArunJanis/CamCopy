@@ -71,6 +71,28 @@ void main() {
       );
     });
 
+    test('cleans one block on its own', () {
+      expect(
+        TextCleaner.cleanBlock('  Take one tablet \ntwice a day after food. '),
+        'Take one tablet twice a day after food.',
+      );
+      expect(
+        TextCleaner.cleanBlock('Call us on\n+91 98765 43210'),
+        'Call us on\n+91 98765 43210',
+      );
+    });
+
+    test('gives empty text for a block with nothing readable', () {
+      expect(TextCleaner.cleanBlock(' | \n • \n'), '');
+    });
+
+    test('leaves out blocks with nothing readable', () {
+      expect(
+        TextCleaner.clean(['City Hospital', ' | ', 'Ward 4']),
+        'City Hospital\nWard 4',
+      );
+    });
+
     test('keeps Hindi lines as they are', () {
       expect(
         TextCleaner.clean(['भोजन के बाद\nदिन में दो बार']),

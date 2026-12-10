@@ -17,9 +17,10 @@ import 'text_match.dart';
 class TextTracker {
   final List<_Block> _blocks = [];
 
-  /// Takes the blocks found in the latest read and returns the text of the
-  /// blocks to show, in reading order: top to bottom, then left to right.
-  List<String> update(List<FoundText> found) {
+  /// Takes the blocks found in the latest read and returns the blocks to
+  /// show, in reading order: top to bottom, then left to right. Each one has
+  /// its settled text and where it was last seen.
+  List<FoundText> update(List<FoundText> found) {
     final kept = <_Block>[];
     final unmatched = List<_Block>.of(_blocks);
 
@@ -43,7 +44,7 @@ class TextTracker {
 
     final shown = _blocks.where((block) => block.confirmed).toList()
       ..sort(_readingOrder);
-    return [for (final block in shown) block.text];
+    return [for (final block in shown) FoundText(block.text, block.box)];
   }
 
   /// Forgets every block, for example when the camera stops.

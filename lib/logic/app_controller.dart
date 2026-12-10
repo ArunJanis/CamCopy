@@ -83,17 +83,21 @@ class AppController extends ChangeNotifier {
   /// How long the big "Copied" message stays on screen.
   final Duration copiedMessageTime;
 
-  /// Right after COPY, taps on the button are ignored for this long, so a
+  /// Right after a copy, taps on the button are ignored for this long, so a
   /// shaky double tap does not hit SCAN AGAIN by accident.
   static const Duration _doubleTapGuard = Duration(milliseconds: 800);
+
+  /// Writing may poke out of the gold frame by this much, as a share of the
+  /// picture, and still count as inside. Allows for the frame and the text
+  /// boxes being a little off.
+  static const double _frameAllowance = 0.02;
 
   AppStage _stage = AppStage.opening;
   AppStage get stage => _stage;
 
-  String _text = '';
-
-  /// The cleaned text shown in the panel. Empty when nothing is readable.
-  String get text => _text;
+  /// The parts of text in the panel: one per block of writing, cleaned, in
+  /// reading order, each with where it sits in the picture.
+  List<FoundText> _parts = const [];
 
   final Completer<void> _openingShown = Completer<void>();
   Future<void> _cameraQueue = Future<void>.value();
@@ -118,18 +122,49 @@ class AppController extends ChangeNotifier {
   /// Debug builds only: block count from the last read, to log changes.
   int _lastFoundCount = -1;
 
+  /// True while a finger is on the text panel.
+  bool _panelTouched = false;
+
+  /// True while the panel asks the user to hold the phone further away.
+  bool _writingCutOff = false;
+
+  /// Reads in a row with writing cut off and nothing to show, up to 2.
+  int _cutOffReads = 0;
+
+  /// Reads in a row with nothing cut off, up to 2.
+  int _clearReads = 0;
+
   /// Ends the big "Copied" message.
   Timer? _copiedTimer;
 
   /// True while the text is being put on the clipboard.
   bool _copying = false;
 
-  /// True for a moment after COPY, while SCAN AGAIN ignores taps.
+  /// True for a moment after a copy, while SCAN AGAIN ignores taps.
   bool _justCopied = false;
   Timer? _justCopiedTimer;
 
   // ---------------------------------------------------------------------------
   // What the screens read
+
+  /// The parts of text shown in the panel, in reading order. Empty when
+  /// nothing is readable. While the picture is held after a copy: only the
+  /// parts that were copied.
+  List<String> get parts => [for (final part in _parts) part.text];
+
+  /// All the text shown in the panel, one part per line.
+  String get text => parts.join('\n');
+
+  /// While the picture is held after a copy: where the copied parts sit in
+  /// the picture, from (0, 0) at the top left to (1, 1) at the bottom right.
+  /// Empty at all other times.
+  List<Rect> get copiedBoxes =>
+      _isHeld ? [for (final part in _parts) part.box] : const [];
+
+  /// True when writing is in view but cut off by the gold frame, and there
+  /// is nothing else to show. The panel then asks the user to hold the phone
+  /// a little further away.
+  bool get writingCutOff => _writingCutOff;
 
   /// Camera picture size in portrait, or null while the camera is not running.
   Size? get previewSize => _camera.previewSize;
@@ -187,16 +222,56 @@ class AppController extends ChangeNotifier {
     _readingArea = area;
   }
 
-  /// Reported by the COPY button. Copies the text in the panel, holds the
-  /// picture still, and confirms with a message, a buzz and the spoken word
-  /// "Copied".
-  Future<void> copy() async {
-    if (_copying || _stage != AppStage.textFound || _text.isEmpty) return;
-    final text = _text;
+  /// Reported by the text panel when a finger goes onto it and when the last
+  /// finger leaves it. While a finger is on the panel its parts stay exactly
+  /// as they are, so the part under the finger cannot change or move away
+  /// just as it is tapped.
+  void touchingPanel(bool touching) {
+    _panelTouched = touching;
+  }
+
+  /// Reported by the COPY ALL button. Copies every part in the panel.
+  Future<void> copyAll() => _copyParts(_parts);
+
+  /// Reported when the user taps one part in the panel. Copies only the part
+  /// at [index] in [parts].
+  Future<void> copyPart(int index) async {
+    if (index < 0 || index >= _parts.length) return;
+    await _copyParts([_parts[index]]);
+  }
+
+  /// Reported by the SCAN AGAIN button. Goes back to the live camera.
+  Future<void> scanAgain() async {
+    if (!_isHeld) return;
+    if (_justCopied) return;
+    _endCopied();
+    unawaited(_speech.stop().catchError((Object _) {}));
+
+    try {
+      await _runCamera(_camera.resume);
+    } catch (error) {
+      if (kDebugMode) debugPrint('CamCopy: could not resume the camera: $error');
+      _setStage(AppStage.error);
+      return;
+    }
+    if (!_disposed && !_hidden) _goLive();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Copying
+
+  bool get _isLive => _stage == AppStage.live || _stage == AppStage.textFound;
+
+  bool get _isHeld => _stage == AppStage.copied || _stage == AppStage.frozen;
+
+  /// Puts [parts] on the clipboard, one per line, holds the picture still,
+  /// and confirms with a message, a buzz and the spoken word "Copied".
+  Future<void> _copyParts(List<FoundText> parts) async {
+    if (_copying || _stage != AppStage.textFound || parts.isEmpty) return;
 
     _copying = true;
     try {
-      await _clipboard.copy(text);
+      await _clipboard.copy([for (final part in parts) part.text].join('\n'));
     } catch (error) {
       if (kDebugMode) debugPrint('CamCopy: could not copy: $error');
       return;
@@ -205,9 +280,9 @@ class AppController extends ChangeNotifier {
     }
     if (_disposed || _hidden || !_isLive) return;
 
-    // The panel keeps showing exactly what went onto the clipboard, even if
-    // a read finished while it was being copied.
-    _text = text;
+    // The panel and the outline on the picture show exactly what went onto
+    // the clipboard, even if a read finished while it was being copied.
+    _parts = parts;
     _setStage(AppStage.copied);
     unawaited(
       _runCamera(_camera.pause).catchError((Object error) {
@@ -227,44 +302,6 @@ class AppController extends ChangeNotifier {
     });
   }
 
-  /// Reported by the SCAN AGAIN button. Goes back to the live camera.
-  Future<void> scanAgain() async {
-    if (_stage != AppStage.copied && _stage != AppStage.frozen) return;
-    if (_justCopied) return;
-    _endCopied();
-    unawaited(_speech.stop().catchError((Object _) {}));
-
-    try {
-      await _runCamera(_camera.resume);
-    } catch (error) {
-      if (kDebugMode) debugPrint('CamCopy: could not resume the camera: $error');
-      _setStage(AppStage.error);
-      return;
-    }
-    if (!_disposed && !_hidden) _goLive();
-  }
-
-  // ---------------------------------------------------------------------------
-  // Warm-up and camera
-
-  bool get _isLive => _stage == AppStage.live || _stage == AppStage.textFound;
-
-  /// While the opening screen shows: load the text reader, and if the user
-  /// allowed the camera on an earlier launch, start it too. The permission
-  /// prompt waits until after the opening screen.
-  Future<void> _warmUp() async {
-    await Future.wait<void>([_warmUpReader(), _warmUpCamera(), _warmUpSpeech()]);
-  }
-
-  Future<void> _warmUpSpeech() async {
-    try {
-      await _speech.warmUp();
-    } catch (error) {
-      // The voice is prepared on first use instead.
-      if (kDebugMode) debugPrint('CamCopy: voice warm-up failed: $error');
-    }
-  }
-
   Future<void> _sayQuietly(String words) async {
     try {
       await _speech.say(words);
@@ -280,6 +317,25 @@ class AppController extends ChangeNotifier {
     _justCopiedTimer?.cancel();
     _justCopiedTimer = null;
     _justCopied = false;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Warm-up and camera
+
+  /// While the opening screen shows: load the text reader, and if the user
+  /// allowed the camera on an earlier launch, start it too. The permission
+  /// prompt waits until after the opening screen.
+  Future<void> _warmUp() async {
+    await Future.wait<void>([_warmUpReader(), _warmUpCamera(), _warmUpSpeech()]);
+  }
+
+  Future<void> _warmUpSpeech() async {
+    try {
+      await _speech.warmUp();
+    } catch (error) {
+      // The voice is prepared on first use instead.
+      if (kDebugMode) debugPrint('CamCopy: voice warm-up failed: $error');
+    }
   }
 
   Future<void> _warmUpReader() async {
@@ -334,10 +390,11 @@ class AppController extends ChangeNotifier {
 
   /// Shows the live picture and starts reading text from it.
   void _goLive() {
-    _text = '';
-    _tracker.clear();
+    if (_disposed) return;
+    _clearReading();
     _readyToRead = true;
-    _setStage(AppStage.live);
+    _stage = AppStage.live;
+    notifyListeners();
     unawaited(
       _runCamera(() async {
         if (_hidden || _disposed) return;
@@ -385,7 +442,7 @@ class AppController extends ChangeNotifier {
     final earliestNext = Future<void>.delayed(readInterval);
     try {
       final found = await _reader.read(frame);
-      if (visit == _visit && !_disposed) _offer(_insideFrame(found));
+      if (visit == _visit && !_disposed) _offer(found);
     } catch (error) {
       // A picture that cannot be read is skipped; the next one comes soon.
       if (kDebugMode) debugPrint('CamCopy: could not read a picture: $error');
@@ -395,32 +452,98 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  /// The blocks whose centre is inside the reading area.
-  List<FoundText> _insideFrame(List<FoundText> found) {
-    final inside = found
-        .where((block) => _readingArea.contains(block.box.center))
-        .toList();
-    if (kDebugMode && found.length != _lastFoundCount) {
-      _lastFoundCount = found.length;
-      debugPrint(
-        'CamCopy: ${found.length} text blocks found, ${inside.length} inside '
-        'the frame (frame ${_readingArea.left.toStringAsFixed(2)}, '
-        '${_readingArea.top.toStringAsFixed(2)} to '
-        '${_readingArea.right.toStringAsFixed(2)}, '
-        '${_readingArea.bottom.toStringAsFixed(2)})',
-      );
+  /// Takes the blocks found in one picture, keeps those that sit fully
+  /// inside the frame, and updates the panel when its parts have changed.
+  /// Blocks cut off by the frame are left out: they are usually broken
+  /// words from the edge of the page, such as "rma" or "Vol-".
+  void _offer(List<FoundText> found) {
+    if (!_isLive) return;
+
+    final inside = <FoundText>[];
+    var cutOff = false;
+    for (final block in found) {
+      if (_fitsInFrame(block.box)) {
+        inside.add(block);
+      } else if (_readingArea.contains(block.box.center)) {
+        cutOff = true;
+      }
     }
-    return inside;
+    _logBlocks(found.length, inside.length);
+
+    final parts = <FoundText>[];
+    for (final block in _tracker.update(inside)) {
+      final text = TextCleaner.cleanBlock(block.text);
+      if (text.isNotEmpty) parts.add(FoundText(text, block.box));
+    }
+
+    // While a finger is on the panel, its parts stay exactly as they are.
+    var changed = false;
+    if (!_panelTouched || _parts.isEmpty) {
+      changed = !listEquals(_textsOf(parts), _textsOf(_parts));
+      _parts = parts;
+      if (changed) {
+        _stage = parts.isEmpty ? AppStage.live : AppStage.textFound;
+      }
+    }
+
+    final wasCutOff = _writingCutOff;
+    _noteCutOff(cutOff: cutOff, nothingShown: _parts.isEmpty);
+    if (changed || _writingCutOff != wasCutOff) notifyListeners();
   }
 
-  /// Updates the panel with the blocks the tracker has confirmed.
-  void _offer(List<FoundText> inside) {
-    if (!_isLive) return;
-    final text = TextCleaner.clean(_tracker.update(inside));
-    if (text == _text) return;
-    _text = text;
-    _stage = text.isEmpty ? AppStage.live : AppStage.textFound;
-    notifyListeners();
+  /// True when [box] sits inside the frame, give or take [_frameAllowance].
+  bool _fitsInFrame(Rect box) {
+    final allowed = _readingArea.inflate(_frameAllowance);
+    return box.left >= allowed.left &&
+        box.top >= allowed.top &&
+        box.right <= allowed.right &&
+        box.bottom <= allowed.bottom;
+  }
+
+  /// Turns the "further away" hint on after two reads in a row with writing
+  /// cut off and nothing to show, and off as soon as there is text to show
+  /// or after two reads in a row with nothing cut off. Waiting for two reads
+  /// keeps the hint from flickering.
+  void _noteCutOff({required bool cutOff, required bool nothingShown}) {
+    if (!nothingShown) {
+      _cutOffReads = 0;
+      _clearReads = 0;
+      _writingCutOff = false;
+    } else if (cutOff) {
+      _clearReads = 0;
+      if (_cutOffReads < 2) _cutOffReads++;
+      if (_cutOffReads == 2) _writingCutOff = true;
+    } else {
+      _cutOffReads = 0;
+      if (_clearReads < 2) _clearReads++;
+      if (_clearReads == 2) _writingCutOff = false;
+    }
+  }
+
+  /// Forgets everything read so far, for a fresh scan.
+  void _clearReading() {
+    _parts = const [];
+    _tracker.clear();
+    _panelTouched = false;
+    _writingCutOff = false;
+    _cutOffReads = 0;
+    _clearReads = 0;
+  }
+
+  static List<String> _textsOf(List<FoundText> parts) => [
+    for (final part in parts) part.text,
+  ];
+
+  void _logBlocks(int found, int inside) {
+    if (!kDebugMode || found == _lastFoundCount) return;
+    _lastFoundCount = found;
+    debugPrint(
+      'CamCopy: $found text blocks found, $inside fully inside the frame '
+      '(frame ${_readingArea.left.toStringAsFixed(2)}, '
+      '${_readingArea.top.toStringAsFixed(2)} to '
+      '${_readingArea.right.toStringAsFixed(2)}, '
+      '${_readingArea.bottom.toStringAsFixed(2)})',
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -429,16 +552,12 @@ class AppController extends ChangeNotifier {
   void _onHidden() {
     _hidden = true;
     _visit++;
-    _text = '';
-    _tracker.clear();
+    _clearReading();
     _endCopied();
     unawaited(_speech.stop().catchError((Object _) {}));
     // A held picture cannot survive the camera closing, so coming back
     // always starts a fresh scan. The copied text is safe on the clipboard.
-    if (_isLive ||
-        _stage == AppStage.frozen ||
-        _stage == AppStage.copied ||
-        _stage == AppStage.error) {
+    if (_isLive || _isHeld || _stage == AppStage.error) {
       _setStage(AppStage.starting);
     }
     unawaited(_stopCamera());

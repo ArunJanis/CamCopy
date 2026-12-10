@@ -7,9 +7,10 @@ import '../logic/app_controller.dart';
 import 'brand.dart';
 import 'widgets/big_button.dart';
 
-/// Main screen: the camera picture with a gold frame, a light panel showing
-/// the text found inside the frame, and one big button under it: COPY while
-/// scanning, SCAN AGAIN once the text has been copied.
+/// Main screen: the camera picture with a gold frame, a light panel listing
+/// the parts of text found inside the frame, and one big button under it:
+/// COPY ALL while scanning, SCAN AGAIN once text has been copied. Tapping
+/// one part in the panel copies just that part.
 class CameraScreen extends StatelessWidget {
   const CameraScreen({super.key});
 
@@ -32,6 +33,7 @@ class CameraScreen extends StatelessWidget {
       );
     } else if (previewSize != null) {
       final held = stage == AppStage.copied || stage == AppStage.frozen;
+      final canCopy = stage == AppStage.textFound;
       body = Column(
         children: [
           Expanded(
@@ -42,6 +44,7 @@ class CameraScreen extends StatelessWidget {
                   previewSize: previewSize,
                   preview: controller.buildPreview(),
                   showFrame: !held,
+                  highlights: controller.copiedBoxes,
                   onTapAt: held ? null : controller.focusAt,
                   onReadingArea: controller.setReadingArea,
                 ),
@@ -50,7 +53,13 @@ class CameraScreen extends StatelessWidget {
             ),
           ),
           _BottomArea(
-            text: controller.text,
+            panel: _TextPanel(
+              parts: controller.parts,
+              copied: held,
+              writingCutOff: controller.writingCutOff,
+              onTapPart: canCopy ? controller.copyPart : null,
+              onTouch: controller.touchingPanel,
+            ),
             button: held
                 ? BigButton(
                     label: 'SCAN AGAIN',
@@ -59,11 +68,9 @@ class CameraScreen extends StatelessWidget {
                     onPressed: controller.scanAgain,
                   )
                 : BigButton(
-                    label: 'COPY',
+                    label: 'COPY ALL',
                     icon: Icons.content_copy_rounded,
-                    onPressed: stage == AppStage.textFound
-                        ? controller.copy
-                        : null,
+                    onPressed: canCopy ? controller.copyAll : null,
                   ),
           ),
         ],
@@ -77,7 +84,7 @@ class CameraScreen extends StatelessWidget {
 }
 
 /// Fits the camera picture so it fills an area, cropping the edges that do
-/// not fit, and converts positions on screen to positions on the picture.
+/// not fit, and converts between positions on screen and on the picture.
 class _CoverFit {
   _CoverFit(Size picture, Size area) {
     final scale = math.max(
@@ -102,18 +109,29 @@ class _CoverFit {
   Rect rectToPicture(Rect rect) =>
       Rect.fromPoints(toPicture(rect.topLeft), toPicture(rect.bottomRight));
 
+  /// A point on the picture, from (0, 0) to (1, 1), as a point on screen.
+  Offset toScreen(Offset point) => Offset(
+    _left + point.dx * _shown.width,
+    _top + point.dy * _shown.height,
+  );
+
+  Rect rectToScreen(Rect rect) =>
+      Rect.fromPoints(toScreen(rect.topLeft), toScreen(rect.bottomRight));
+
   static double _unit(double value) =>
       value < 0.0 ? 0.0 : (value > 1.0 ? 1.0 : value);
 }
 
 /// The camera picture with the gold reading frame. Tapping focuses on that
 /// spot and shows a gold ring there so the user sees the tap worked. While
-/// the picture is held still, the frame is hidden and taps do nothing.
+/// the picture is held still, the frame is hidden, taps do nothing, and the
+/// copied text is outlined in gold.
 class _CameraArea extends StatefulWidget {
   const _CameraArea({
     required this.previewSize,
     required this.preview,
     required this.showFrame,
+    required this.highlights,
     required this.onTapAt,
     required this.onReadingArea,
   });
@@ -121,6 +139,9 @@ class _CameraArea extends StatefulWidget {
   final Size previewSize;
   final Widget preview;
   final bool showFrame;
+
+  /// Boxes to outline, on the picture from (0, 0) to (1, 1).
+  final List<Rect> highlights;
   final ValueChanged<Offset>? onTapAt;
   final ValueChanged<Rect> onReadingArea;
 
@@ -193,6 +214,15 @@ class _CameraAreaState extends State<_CameraArea> {
                 IgnorePointer(
                   child: CustomPaint(painter: _FramePainter(frame)),
                 ),
+              if (widget.highlights.isNotEmpty)
+                IgnorePointer(
+                  child: CustomPaint(
+                    painter: _HighlightPainter([
+                      for (final box in widget.highlights)
+                        fit.rectToScreen(box),
+                    ]),
+                  ),
+                ),
               if (ring != null)
                 Positioned(
                   left: ring.dx - _FocusRing.size / 2,
@@ -255,6 +285,48 @@ class _FramePainter extends CustomPainter {
   bool shouldRepaint(_FramePainter oldDelegate) => oldDelegate.frame != frame;
 }
 
+/// Gold outline around each piece of copied text on the held picture, with
+/// a dark edge so it stays visible on white paper.
+class _HighlightPainter extends CustomPainter {
+  _HighlightPainter(this.boxes);
+
+  /// Boxes on screen.
+  final List<Rect> boxes;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final wash = Paint()..color = Brand.goldWash;
+    final edge = Paint()
+      ..color = const Color(0x99000000)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 9;
+    final gold = Paint()
+      ..color = Brand.gold
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 5;
+
+    for (final box in boxes) {
+      final outline = RRect.fromRectAndRadius(
+        box.inflate(8),
+        const Radius.circular(10),
+      );
+      canvas
+        ..drawRRect(outline, wash)
+        ..drawRRect(outline, edge)
+        ..drawRRect(outline, gold);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_HighlightPainter oldDelegate) {
+    if (oldDelegate.boxes.length != boxes.length) return true;
+    for (var i = 0; i < boxes.length; i++) {
+      if (oldDelegate.boxes[i] != boxes[i]) return true;
+    }
+    return false;
+  }
+}
+
 /// Gold ring that pops in where the user tapped, then fades away.
 class _FocusRing extends StatelessWidget {
   const _FocusRing({super.key});
@@ -290,9 +362,9 @@ class _FocusRing extends StatelessWidget {
 
 /// Navy strip under the camera with the text panel and the main button.
 class _BottomArea extends StatelessWidget {
-  const _BottomArea({required this.text, required this.button});
+  const _BottomArea({required this.panel, required this.button});
 
-  final String text;
+  final Widget panel;
   final Widget button;
 
   @override
@@ -304,62 +376,89 @@ class _BottomArea extends StatelessWidget {
         minimum: const EdgeInsets.all(16),
         child: Column(
           mainAxisSize: MainAxisSize.min,
-          children: [
-            _TextPanel(text: text),
-            const SizedBox(height: 14),
-            button,
-          ],
+          children: [panel, const SizedBox(height: 14), button],
         ),
       ),
     );
   }
 }
 
-/// Light panel showing the text found, or a hint when there is none.
-/// It keeps the same height whether or not text is found, so the camera
-/// picture above it never jumps.
+/// Light panel listing the parts of text found, or a hint when there are
+/// none. Each part can be tapped to copy just that part. After a copy it
+/// lists only what was copied. It keeps the same height whatever it shows,
+/// so the camera picture above it never jumps.
 class _TextPanel extends StatelessWidget {
-  const _TextPanel({required this.text});
+  const _TextPanel({
+    required this.parts,
+    required this.copied,
+    required this.writingCutOff,
+    required this.onTapPart,
+    required this.onTouch,
+  });
 
-  final String text;
+  final List<String> parts;
+
+  /// True while the picture is held after a copy.
+  final bool copied;
+
+  /// True when writing is in view but does not fit inside the frame.
+  final bool writingCutOff;
+
+  /// Called with the position of the part tapped, or null while parts
+  /// cannot be copied.
+  final ValueChanged<int>? onTapPart;
+
+  /// Called when a finger goes onto the list and when the last one leaves.
+  final ValueChanged<bool> onTouch;
 
   @override
   Widget build(BuildContext context) {
     final screenHeight = MediaQuery.sizeOf(context).height;
     final height = math.min(math.max(screenHeight * 0.26, 150.0), 320.0);
+    final onTapPart = this.onTapPart;
 
-    final Widget content = text.isEmpty
-        ? const Center(
-            child: Padding(
-              padding: EdgeInsets.all(20),
-              child: Text(
-                'Point the camera at some writing',
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  color: Brand.ink,
-                  fontSize: 24,
-                  fontWeight: FontWeight.w600,
-                  height: 1.3,
+    final Widget content;
+    if (parts.isEmpty) {
+      content = _PanelHint(
+        writingCutOff
+            ? 'Hold the phone a little further away so all the writing '
+                  'fits inside the gold corners'
+            : 'Point the camera at some writing',
+      );
+    } else {
+      content = _TouchWatcher(
+        onTouch: onTouch,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (!copied && parts.length > 1)
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(6, 2, 6, 12),
+                  child: Text(
+                    'To copy just one part, tap it.',
+                    style: TextStyle(
+                      color: Brand.navy,
+                      fontSize: 22,
+                      fontWeight: FontWeight.w700,
+                      height: 1.25,
+                    ),
+                  ),
                 ),
-              ),
-            ),
-          )
-        : SingleChildScrollView(
-            key: ValueKey(text),
-            padding: const EdgeInsets.all(20),
-            child: SizedBox(
-              width: double.infinity,
-              child: Text(
-                text,
-                style: const TextStyle(
-                  color: Brand.ink,
-                  fontSize: 24,
-                  fontWeight: FontWeight.w500,
-                  height: 1.35,
+              for (final (index, part) in parts.indexed) ...[
+                if (index > 0) const SizedBox(height: 10),
+                _PartRow(
+                  text: part,
+                  copied: copied,
+                  onTap: onTapPart == null ? null : () => onTapPart(index),
                 ),
-              ),
-            ),
-          );
+              ],
+            ],
+          ),
+        ),
+      );
+    }
 
     return SizedBox(
       height: height,
@@ -378,7 +477,147 @@ class _TextPanel extends StatelessWidget {
   }
 }
 
-/// Big "Copied" message shown over the held picture for a moment after COPY.
+/// A short message in the middle of the empty text panel.
+class _PanelHint extends StatelessWidget {
+  const _PanelHint(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(20),
+        child: Text(
+          text,
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+            color: Brand.ink,
+            fontSize: 24,
+            fontWeight: FontWeight.w600,
+            height: 1.3,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// One part of the text in the panel: a white card with a copy sign that
+/// copies just this part when tapped. After a copy it has a gold edge and a
+/// tick, and does nothing when tapped.
+class _PartRow extends StatelessWidget {
+  const _PartRow({
+    required this.text,
+    required this.copied,
+    required this.onTap,
+  });
+
+  final String text;
+  final bool copied;
+  final VoidCallback? onTap;
+
+  /// Never shorter than this, so it is easy to hit.
+  static const double minHeight = 64;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Brand.white,
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: copied
+            ? const BorderSide(color: Brand.gold, width: 4)
+            : const BorderSide(color: Brand.edge, width: 2),
+      ),
+      child: InkWell(
+        onTap: onTap,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: minHeight),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 12, 12),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    text,
+                    style: const TextStyle(
+                      color: Brand.ink,
+                      fontSize: 24,
+                      fontWeight: FontWeight.w500,
+                      height: 1.35,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                ExcludeSemantics(
+                  child: Icon(
+                    copied
+                        ? Icons.check_circle_rounded
+                        : Icons.content_copy_rounded,
+                    size: 30,
+                    color: Brand.navy,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Reports when a finger goes onto [child] and when the last finger leaves
+/// it, including when the finger is lifted to finish a tap.
+class _TouchWatcher extends StatefulWidget {
+  const _TouchWatcher({required this.onTouch, required this.child});
+
+  final ValueChanged<bool> onTouch;
+  final Widget child;
+
+  @override
+  State<_TouchWatcher> createState() => _TouchWatcherState();
+}
+
+class _TouchWatcherState extends State<_TouchWatcher> {
+  final Set<int> _fingers = {};
+
+  void _down(PointerDownEvent event) {
+    if (_fingers.isEmpty) widget.onTouch(true);
+    _fingers.add(event.pointer);
+  }
+
+  void _up(PointerEvent event) {
+    if (_fingers.remove(event.pointer) && _fingers.isEmpty) {
+      widget.onTouch(false);
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_fingers.isNotEmpty) {
+      _fingers.clear();
+      widget.onTouch(false);
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: _down,
+      onPointerUp: _up,
+      onPointerCancel: _up,
+      child: widget.child,
+    );
+  }
+}
+
+/// Big "Copied" message shown over the held picture for a moment after a
+/// copy.
 class _CopiedMessage extends StatelessWidget {
   const _CopiedMessage();
 
